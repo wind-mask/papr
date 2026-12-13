@@ -96,6 +96,7 @@
 
 - 原生支持本地免 Key Ollama(`/api/tags` 自动探测可用模型),零 API 费用即可使用全套 AI 能力。
 - 按任务类型配置 **Fast / Strong** 分级模型路由,兼顾响应速度与推理深度。
+- 在「设置 → AI 与模型」中为主模型和快速模型分别设置上下文窗口（默认 65,536 Token）和最大输出（默认 8,192 Token）。请按模型支持的范围填写。Papr 会根据估算的输入长度缩减可用输出额度。简报被截断时，当前页面会保留已生成的内容，不写入历史。
 - 月度预算护栏:支持软提醒与硬拦截(提供单次「Allow Once」放行),内置 Token 用量台账与 CSV 导出,CLI 提供 `papr ai status` / `papr ai usage`。
 
 ### ⚙️ 8. 规则引擎:When / Then 自动化([#12](https://github.com/AmintaCCCP/papr/pull/12)、[#13](https://github.com/AmintaCCCP/papr/pull/13))

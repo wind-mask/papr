@@ -9,7 +9,7 @@
 //! the desktop app maps that to "the user closed the AI panel".
 
 use crate::error::{AppError, AppResult};
-use crate::models::{AiTier, OllamaModelInfo};
+use crate::models::{AiTier, AiTokenLimits, OllamaModelInfo};
 use reqwest::{Client, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -54,9 +54,7 @@ async fn ensure_success(
 /// requests override it with a generous bound.
 const AI_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Output token cap for summaries / Q&A / digests, applied to every provider so
-/// a response stays bounded in length and cost. These all fit comfortably within
-/// it. Translation overrides it with [`TRANSLATE_MAX_TOKENS`].
+/// Short article summaries have a smaller budget than briefings and chats.
 pub const MAX_TOKENS: u32 = 1024;
 
 /// Output token cap for one translation batch. A batch's translated HTML tracks
@@ -64,10 +62,8 @@ pub const MAX_TOKENS: u32 = 1024;
 /// summary. Paired with [`TRANSLATE_CHUNK_BUDGET`] so a batch fits under it.
 pub const TRANSLATE_MAX_TOKENS: u32 = 4096;
 
-/// Output token cap for one article-chat answer: between the summary cap and
-/// the translation cap — chat answers quote passages and can run long, but
-/// stay conversational.
-pub const CHAT_MAX_TOKENS: u32 = 2048;
+/// Compact article importance scores (separate from AI triage).
+pub const RATING_MAX_TOKENS: u32 = 2048;
 
 /// Output token cap for Stage 1 AI dedup clustering (compact JSON).
 pub const DEDUP_CLUSTER_MAX_TOKENS: u32 = 2048;
@@ -208,6 +204,7 @@ pub struct TurnOutcome {
     pub text: String,
     pub tool_calls: Vec<ToolCallRequest>,
     pub completed: bool,
+    pub truncated: bool,
     pub usage: TokenUsage,
 }
 
@@ -237,6 +234,55 @@ pub fn provider_from_str(s: &str) -> Provider {
     }
 }
 
+impl AiTokenLimits {
+    pub fn validate(self) -> AppResult<()> {
+        if self.max_output_tokens == 0 || self.max_output_tokens >= self.context_tokens {
+            return Err(AppError::code("aiInvalidTokenLimits"));
+        }
+        Ok(())
+    }
+
+    pub fn from_settings(conn: &rusqlite::Connection, prefix: &str) -> Self {
+        let defaults = Self::default();
+        let limits = Self {
+            context_tokens: crate::db::setting_parsed(
+                conn,
+                &format!("{prefix}ai_context_tokens"),
+                defaults.context_tokens,
+            ),
+            max_output_tokens: crate::db::setting_parsed(
+                conn,
+                &format!("{prefix}ai_max_output_tokens"),
+                defaults.max_output_tokens,
+            ),
+        };
+        if limits.validate().is_ok() {
+            limits
+        } else {
+            defaults
+        }
+    }
+
+    /// Estimate the complete wire input, including tool definitions, history
+    /// and tool results. Leave room for provider-specific message framing.
+    /// Never slice a JSON payload or drop the user's question to make it fit.
+    fn apply(self, body: &mut Value, task_max: u32) -> AppResult<()> {
+        self.apply_with_images(body, task_max, 0)
+    }
+
+    fn apply_with_images(self, body: &mut Value, task_max: u32, count: usize) -> AppResult<()> {
+        self.validate()?;
+        let input = estimate_tokens(&body.to_string()) + 64 + IMAGE_TOKENS * count as u64;
+        let remaining = u64::from(self.context_tokens).saturating_sub(input);
+        let output = task_max.min(self.max_output_tokens).min(remaining as u32);
+        if output == 0 {
+            return Err(AppError::code("aiContextExceeded"));
+        }
+        body["max_tokens"] = json!(output);
+        Ok(())
+    }
+}
+
 /// Resolved AI configuration read from the settings table.
 ///
 /// `Clone` (deliberately NOT `Debug` — it carries the API key, which must
@@ -260,6 +306,7 @@ pub struct AiConfig {
     /// Which configured slot this config came from. The ledger records it so
     /// the panel can show Fast/Strong spend separately.
     tier: AiTier,
+    pub limits: AiTokenLimits,
 }
 
 impl AiConfig {
@@ -327,6 +374,7 @@ impl AiConfig {
             base_url,
             is_local,
             tier,
+            limits: AiTokenLimits::default(),
         })
     }
 
@@ -466,6 +514,42 @@ pub async fn stream_chat_cancellable(
     })
 }
 
+/// A downscaled JPEG, paired with the ID of the article it belongs to.
+pub struct ArticleImage {
+    pub id: i64,
+    pub jpeg_base64: String,
+}
+
+// Local estimate for a <=512px thumbnail. Provider usage overrides it.
+const IMAGE_TOKENS: u64 = 512;
+
+fn prepare_conversation(
+    cfg: &AiConfig, body: &mut Value, max_tokens: u32, images: &[ArticleImage],
+) -> AppResult<()> {
+    // Budget before inserting base64: encoded bytes are not text tokens.
+    cfg.limits.apply_with_images(body, max_tokens, images.len())?;
+    if images.is_empty() {
+        return Ok(());
+    }
+    let last = body["messages"].as_array_mut().and_then(|msgs| msgs.last_mut())
+        .ok_or_else(|| AppError::code("badRequest"))?;
+    let mut blocks = vec![json!({"type": "text", "text": last["content"].take()})];
+    for image in images {
+        blocks.push(json!({"type":"text", "text": format!("Article id {}", image.id)}));
+        blocks.push(if cfg.provider.is_openai_compatible() {
+            json!({"type":"image_url","image_url":{
+                "url": format!("data:image/jpeg;base64,{}", image.jpeg_base64)
+            }})
+        } else {
+            json!({"type":"image","source":{
+                "type":"base64","media_type":"image/jpeg","data":image.jpeg_base64
+            }})
+        });
+    }
+    last["content"] = Value::Array(blocks);
+    Ok(())
+}
+
 /// Stream one multi-turn conversation turn, optionally offering read-only tools.
 /// When `tools` is non-empty and `allow_tool_calls` is `false`, the `tools`
 /// definitions stay in the request (required by Anthropic whenever prior
@@ -482,6 +566,23 @@ pub async fn stream_conversation(
     max_tokens: u32,
     cancel: Option<&CancelSignal>,
 ) -> AppResult<TurnOutcome> {
+    stream_with_images(client, cfg, system, messages, tools, allow_tool_calls,
+        sink, max_tokens, cancel, &[]).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_with_images(
+    client: &Client,
+    cfg: &AiConfig,
+    system: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolDef],
+    allow_tool_calls: bool,
+    sink: &mut DeltaSink<'_>,
+    max_tokens: u32,
+    cancel: Option<&CancelSignal>,
+    images: &[ArticleImage],
+) -> AppResult<TurnOutcome> {
     if cfg.provider.is_openai_compatible() {
         stream_openai_conversation(
             client,
@@ -493,6 +594,7 @@ pub async fn stream_conversation(
             sink,
             max_tokens,
             cancel,
+            images,
         )
         .await
     } else {
@@ -506,6 +608,7 @@ pub async fn stream_conversation(
             sink,
             max_tokens,
             cancel,
+            images,
         )
         .await
     }
@@ -582,6 +685,7 @@ async fn stream_anthropic_conversation(
     sink: &mut DeltaSink<'_>,
     max_tokens: u32,
     cancel: Option<&CancelSignal>,
+    images: &[ArticleImage],
 ) -> AppResult<TurnOutcome> {
     let mut wire_msgs: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
@@ -666,7 +770,6 @@ async fn stream_anthropic_conversation(
 
     let mut body = json!({
         "model": cfg.model,
-        "max_tokens": max_tokens,
         "system": system,
         "stream": true,
         "messages": wire_msgs,
@@ -688,6 +791,7 @@ async fn stream_anthropic_conversation(
         }
     }
 
+    prepare_conversation(cfg, &mut body, max_tokens, images)?;
     let mut req = client
         .post(format!("{}/messages", cfg.base_url))
         .header("anthropic-version", "2023-06-01")
@@ -702,11 +806,12 @@ async fn stream_anthropic_conversation(
             text: String::new(),
             tool_calls: Vec::new(),
             completed: false,
+            truncated: false,
             usage: TokenUsage::default(),
         });
     };
     let input_text = conversation_input_text(system, messages, tools);
-    consume_sse_turn(resp, sink, Provider::Anthropic, &input_text, cancel).await
+    consume_sse_turn(resp, sink, Provider::Anthropic, &input_text, images.len(), cancel).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -720,6 +825,7 @@ async fn stream_openai_conversation(
     sink: &mut DeltaSink<'_>,
     max_tokens: u32,
     cancel: Option<&CancelSignal>,
+    images: &[ArticleImage],
 ) -> AppResult<TurnOutcome> {
     let mut wire_msgs: Vec<Value> = vec![json!({ "role": "system", "content": system })];
     for m in messages {
@@ -775,7 +881,6 @@ async fn stream_openai_conversation(
 
     let mut body = json!({
         "model": cfg.model,
-        "max_tokens": max_tokens,
         "stream": true,
         "stream_options": { "include_usage": true },
         "messages": wire_msgs,
@@ -800,6 +905,7 @@ async fn stream_openai_conversation(
         }
     }
 
+    prepare_conversation(cfg, &mut body, max_tokens, images)?;
     let url = format!("{}/chat/completions", openai_chat_base(cfg));
     // A local model may legitimately carry no key; sending `Bearer ` (empty)
     // makes some reverse proxies and Ollama reject the request outright.
@@ -808,11 +914,12 @@ async fn stream_openai_conversation(
             text: String::new(),
             tool_calls: Vec::new(),
             completed: false,
+            truncated: false,
             usage: TokenUsage::default(),
         });
     };
     let input_text = conversation_input_text(system, messages, tools);
-    consume_sse_turn(resp, sink, Provider::OpenAi, &input_text, cancel).await
+    consume_sse_turn(resp, sink, Provider::OpenAi, &input_text, images.len(), cancel).await
 }
 
 #[derive(Default)]
@@ -970,6 +1077,7 @@ async fn consume_sse_turn(
     sink: &mut DeltaSink<'_>,
     provider: Provider,
     input_text: &str,
+    image_count: usize,
     cancel: Option<&CancelSignal>,
 ) -> AppResult<TurnOutcome> {
     let mut resp = ensure_success(resp, "AI API", cancel).await?;
@@ -986,14 +1094,22 @@ async fn consume_sse_turn(
         is_estimated: false,
     };
 
+    let settle = |usage: &mut TokenUsage, full: &str| {
+        let missing_input = usage.input_tokens == USAGE_UNSEEN;
+        finalize_usage(usage, input_text, full);
+        if missing_input {
+            usage.input_tokens += IMAGE_TOKENS * image_count as u64;
+        }
+    };
     loop {
         let maybe_chunk = if let Some(sig) = cancel {
             if sig.is_cancelled() {
-                finalize_usage(&mut usage, input_text, &full);
+                settle(&mut usage, &full);
                 return Ok(TurnOutcome {
                     text: full,
                     tool_calls: Vec::new(),
                     completed: false,
+                    truncated: false,
                     usage,
                 });
             }
@@ -1002,11 +1118,12 @@ async fn consume_sse_turn(
                 _ = sig.cancelled() => {
                     // Cancelled before a final usage frame: settle any counters
                     // still unseen so a sentinel never reaches the ledger.
-                    finalize_usage(&mut usage, input_text, &full);
+                    settle(&mut usage, &full);
                     return Ok(TurnOutcome {
                         text: full,
                         tool_calls: Vec::new(),
                         completed: false,
+                        truncated: false,
                         usage,
                     });
                 }
@@ -1039,11 +1156,12 @@ async fn consume_sse_turn(
             )? {
                 LineOutcome::Continue => {}
                 LineOutcome::ChannelClosed => {
-                    finalize_usage(&mut usage, input_text, &full);
+                    settle(&mut usage, &full);
                     return Ok(TurnOutcome {
                         text: full,
                         tool_calls: Vec::new(),
                         completed: false,
+                        truncated: false,
                         usage,
                     });
                 }
@@ -1064,11 +1182,12 @@ async fn consume_sse_turn(
         )? {
             LineOutcome::Continue => {}
             LineOutcome::ChannelClosed => {
-                finalize_usage(&mut usage, input_text, &full);
+                settle(&mut usage, &full);
                 return Ok(TurnOutcome {
                     text: full,
                     tool_calls: Vec::new(),
                     completed: false,
+                    truncated: false,
                     usage,
                 });
             }
@@ -1118,11 +1237,12 @@ async fn consume_sse_turn(
         Vec::new()
     };
 
-    finalize_usage(&mut usage, &input_text, &full);
+    settle(&mut usage, &full);
     Ok(TurnOutcome {
         text: full,
         tool_calls,
         completed,
+        truncated,
         usage,
     })
 }
@@ -1246,13 +1366,13 @@ async fn stream_anthropic(
     sink: &mut DeltaSink<'_>,
     max_tokens: u32,
 ) -> AppResult<ChatOutcome> {
-    let body = json!({
+    let mut body = json!({
         "model": cfg.model,
-        "max_tokens": max_tokens,
         "system": system,
         "stream": true,
         "messages": [{ "role": "user", "content": user }],
     });
+    cfg.limits.apply(&mut body, max_tokens)?;
     let mut req = client
         .post(format!("{}/messages", cfg.base_url))
         .header("anthropic-version", "2023-06-01")
@@ -1275,9 +1395,8 @@ async fn stream_openai(
     sink: &mut DeltaSink<'_>,
     max_tokens: u32,
 ) -> AppResult<ChatOutcome> {
-    let body = json!({
+    let mut body = json!({
         "model": cfg.model,
-        "max_tokens": max_tokens,
         "stream": true,
         "stream_options": { "include_usage": true },
         "messages": [
@@ -1285,6 +1404,7 @@ async fn stream_openai(
             { "role": "user", "content": user },
         ],
     });
+    cfg.limits.apply(&mut body, max_tokens)?;
     let url = format!("{}/chat/completions", openai_chat_base(cfg));
     let Some(resp) = post_openai_chat(client, &url, body, cfg, None).await? else {
         return Ok(ChatOutcome {
@@ -2447,6 +2567,58 @@ mod tests {
         (format!("http://{address}"), log, server)
     }
 
+    #[test]
+    fn token_limits_preserve_old_slots_and_budget_for_input_and_tools() {
+        let slot: crate::models::AiSlotConfig = serde_json::from_value(json!({
+            "provider": "deepseek", "apiKey": "", "model": "", "baseUrl": ""
+        })).unwrap();
+        assert_eq!(slot.limits, super::AiTokenLimits::default());
+        let serialized = serde_json::to_value(slot).unwrap();
+        assert_eq!(serialized["maxOutputTokens"], 8192);
+        assert_eq!(serialized["contextTokens"], 65536);
+
+        let limits = super::AiTokenLimits { context_tokens: 2048, max_output_tokens: 1024 };
+        let mut short = json!({"messages": ["hello"]});
+        limits.apply(&mut short, 4096).unwrap();
+        assert_eq!(short["max_tokens"], 1024);
+        let mut small_task = json!({"messages": ["hello"]});
+        limits.apply(&mut small_task, 64).unwrap();
+        assert_eq!(small_task["max_tokens"], 64);
+        let mut long = json!({"messages": ["hello"], "tools": ["中".repeat(2000)]});
+        limits.apply(&mut long, 4096).unwrap();
+        assert!((1..1024).contains(&long["max_tokens"].as_u64().unwrap()));
+        let mut oversized = json!({"messages": ["中".repeat(4000)]});
+        assert_eq!(limits.apply(&mut oversized, 4096).unwrap_err().code_str(), "aiContextExceeded");
+        assert!(super::AiTokenLimits { max_output_tokens: 0, ..limits }.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn output_limits_reach_both_apis_and_truncation_survives_the_stream() {
+        let (base, log, server) = serve_sequence(vec![
+            ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"),
+            ("200 OK", "data: {\"type\":\"message_stop\"}\n\n"),
+        ]);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cfg = super::AiConfig::new(Some("deepseek".into()), None, None, Some(base.clone())).unwrap();
+        let turn = super::stream_conversation(
+            &client, &cfg, "system", &[super::ConversationMessage::User("briefing".into())],
+            &[], false, &mut |_| true, cfg.limits.max_output_tokens, None,
+        ).await.unwrap();
+        assert!(turn.truncated && !turn.completed);
+        assert_eq!(turn.text, "partial");
+
+        let mut cfg = super::AiConfig::new(Some("anthropic".into()), None, None, Some(base)).unwrap();
+        cfg.limits.max_output_tokens = 512;
+        super::complete_chat(&client, &cfg, "system", "hello", 2048).await.unwrap();
+        server.join().unwrap();
+        let requests = log.lock().unwrap();
+        for (request, expected) in requests.iter().zip([8192, 512]) {
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["max_tokens"], expected);
+        }
+    }
+
     #[tokio::test]
     async fn a_400_naming_stream_options_is_retried_without_the_field() {
         let (base, log, server) = serve_sequence(vec![
@@ -2538,6 +2710,7 @@ mod tests {
             &mut sink,
             Provider::OpenAi,
             prompt,
+            0,
             Some(&sig),
         )
         .await

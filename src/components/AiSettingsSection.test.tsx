@@ -28,9 +28,9 @@ const h = vi.hoisted(() => {
   }
 
   const config: AiRoutingConfig = {
-    strong: { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" },
+    strong: { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "", contextTokens: 65536, maxOutputTokens: 8192 },
     fastEnabled: false,
-    fast: { provider: "ollama", apiKey: "", model: "qwen2.5:7b", baseUrl: "http://127.0.0.1:11434/v1" },
+    fast: { provider: "ollama", apiKey: "", model: "qwen2.5:7b", baseUrl: "http://127.0.0.1:11434/v1", contextTokens: 65536, maxOutputTokens: 8192 },
     taskRoutes: {},
     monthlyLimitUsd: 8,
     warnPct: 80,
@@ -109,12 +109,14 @@ const indexStatus: EmbeddingIndexStatus = {
 
 beforeEach(() => {
   h.embeddingGetStatus.mockResolvedValue(indexStatus);
-  h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" };
+  h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "", contextTokens: 65536, maxOutputTokens: 8192 };
   h.config.fast = {
     provider: "ollama",
     apiKey: "",
     model: "qwen2.5:7b",
     baseUrl: "http://127.0.0.1:11434/v1",
+    contextTokens: 65536,
+    maxOutputTokens: 8192,
   };
   h.config.fastEnabled = false;
   h.config.monthlyLimitUsd = 8;
@@ -203,12 +205,51 @@ describe("AiSettingsSection", () => {
     await waitFor(() => expect(container.querySelector("#ai-fast-provider")).toBeNull());
   });
 
+  it("saves a valid token pair together and can restore the defaults", async () => {
+    const view = renderSection();
+    const context = await view.findByLabelText(i18n.t("settings.ai.contextTokens")) as HTMLInputElement;
+    const output = view.getByLabelText(i18n.t("settings.ai.maxOutputTokens")) as HTMLInputElement;
+    expect(context.value).toBe("65536");
+    expect(output.value).toBe("8192");
+
+    fireEvent.change(context, { target: { value: "8192" } });
+    fireEvent.blur(context);
+    expect(view.getByText(i18n.t("error.aiInvalidTokenLimits"))).toBeTruthy();
+    expect(h.saveAiRoutingConfig).not.toHaveBeenCalled();
+    fireEvent.change(output, { target: { value: "2048" } });
+    fireEvent.blur(output);
+    await waitFor(() => expect(h.saveAiRoutingConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        strong: expect.objectContaining({ contextTokens: 8192, maxOutputTokens: 2048 }),
+      }),
+    ));
+    expect(view.queryByText(i18n.t("error.aiInvalidTokenLimits"))).toBeNull();
+
+    fireEvent.click(view.getByText(i18n.t("settings.ai.resetTokenLimits")));
+    await waitFor(() => expect(h.saveAiRoutingConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        strong: expect.objectContaining({ contextTokens: 65536, maxOutputTokens: 8192 }),
+      }),
+    ));
+  });
+
+  it("keeps the fast model limits independent from the primary model", async () => {
+    h.config.fastEnabled = true;
+    const view = renderSection();
+    const outputs = await view.findAllByLabelText(i18n.t("settings.ai.maxOutputTokens"));
+    fireEvent.change(outputs[1], { target: { value: "4096" } });
+    fireEvent.blur(outputs[1]);
+    await waitFor(() => expect(h.saveAiRoutingConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        strong: expect.objectContaining({ maxOutputTokens: 8192 }),
+        fast: expect.objectContaining({ maxOutputTokens: 4096 }),
+      }),
+    ));
+  });
+
   it("persists the monthly budget limit on blur", async () => {
-    const { container } = renderSection();
-    await waitFor(() =>
-      expect(container.querySelector<HTMLInputElement>('input[type="number"]')).not.toBeNull(),
-    );
-    const limit = container.querySelector<HTMLInputElement>('input[type="number"]')!;
+    const view = renderSection();
+    const limit = await view.findByLabelText(i18n.t("settings.ai.budgetMonthlyLimit")) as HTMLInputElement;
     expect(limit.value).toBe("8");
 
     fireEvent.change(limit, { target: { value: "20" } });
@@ -241,8 +282,8 @@ describe("AiSettingsSection", () => {
   });
 
   it("guides the user to configure a local model when fallback has none", async () => {
-    h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" };
-    h.config.fast = { provider: "openai", apiKey: "sk-test", model: "", baseUrl: "" };
+    h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "", contextTokens: 65536, maxOutputTokens: 8192 };
+    h.config.fast = { provider: "openai", apiKey: "sk-test", model: "", baseUrl: "", contextTokens: 65536, maxOutputTokens: 8192 };
     h.config.exceededPolicy = "fallback_local";
     const { container } = renderSection();
     await waitFor(() =>

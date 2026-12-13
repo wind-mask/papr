@@ -165,7 +165,7 @@ export default function AiSettingsSection({
   const setSlot = (
     which: "strong" | "fast",
     field: keyof AiSlotConfig,
-    value: string,
+    value: string | number,
     persist: boolean,
   ) => {
     const cur = configRef.current;
@@ -988,7 +988,7 @@ function SlotSection({
   detectEmpty: boolean;
   onDetect: () => void;
   onTest: () => void;
-  onChange: (field: keyof AiSlotConfig, value: string, persist: boolean) => void;
+  onChange: <K extends keyof AiSlotConfig>(field: K, value: AiSlotConfig[K], persist: boolean) => void;
   nested?: boolean;
 }) {
   const { t } = useTranslation();
@@ -1125,6 +1125,14 @@ function SlotSection({
           onBlur={() => onChange("baseUrl", slot.baseUrl.trim(), true)}
         />
       </Row>
+      <TokenLimits
+        which={which}
+        slot={slot}
+        onSave={(context, output) => {
+          onChange("contextTokens", context, false);
+          onChange("maxOutputTokens", output, true);
+        }}
+      />
       <Row label={t("settings.advanced.aiTest")} desc={t("settings.advanced.aiTestDesc")}>
         <div className="ai-test">
           <button
@@ -1143,6 +1151,80 @@ function SlotSection({
         </div>
       </Row>
     </div>
+  );
+}
+
+// Edit the pair separately from the persisted draft. This lets a user reduce
+// the window first, then lower the output cap without saving an invalid pair.
+function TokenLimits({
+  which,
+  slot,
+  onSave,
+}: {
+  which: "strong" | "fast";
+  slot: AiSlotConfig;
+  onSave: (context: number, output: number) => void;
+}) {
+  const { t } = useTranslation();
+  const [context, setContext] = useState(String(slot.contextTokens));
+  const [output, setOutput] = useState(String(slot.maxOutputTokens));
+  const [showError, setShowError] = useState(false);
+  const valid = [context, output].every((v) =>
+    Number.isInteger(Number(v)) && Number(v) > 0 && Number(v) <= 0xffffffff
+  ) && Number(output) < Number(context);
+  const save = (windowSize: number, cap: number) => {
+    setContext(String(windowSize));
+    setOutput(String(cap));
+    setShowError(false);
+    if (windowSize !== slot.contextTokens || cap !== slot.maxOutputTokens) {
+      onSave(windowSize, cap);
+    }
+  };
+  const commit = () => valid ? save(Number(context), Number(output)) : setShowError(true);
+  const errorId = `ai-${which}-limits-error`;
+  const inputProps = {
+    type: "number",
+    className: "s-text-input",
+    min: 1,
+    step: 1,
+    "aria-invalid": showError && !valid,
+    "aria-describedby": showError && !valid ? errorId : undefined,
+    onBlur: commit,
+    onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === "Enter") e.currentTarget.blur();
+    },
+  };
+  return (
+    <>
+      <Row label={t("settings.ai.contextTokens")} desc={t("settings.ai.contextTokensDesc")}>
+        <input
+          {...inputProps}
+          id={`ai-${which}-context`}
+          value={context}
+          onChange={(e) => setContext(e.target.value)}
+        />
+      </Row>
+      <Row label={t("settings.ai.maxOutputTokens")} desc={t("settings.ai.maxOutputTokensDesc")}>
+        <input
+          {...inputProps}
+          id={`ai-${which}-output`}
+          value={output}
+          onChange={(e) => setOutput(e.target.value)}
+        />
+      </Row>
+      <div className="ai-limit-footer">
+        {showError && !valid ? (
+          <span className="ai-test-err" role="alert" id={errorId}>
+            {t("error.aiInvalidTokenLimits")}
+          </span>
+        ) : (
+          <span className="settings-row-desc">{t("settings.ai.tokenLimitsHint")}</span>
+        )}
+        <button type="button" className="s-btn" onClick={() => save(65536, 8192)}>
+          {t("settings.ai.resetTokenLimits")}
+        </button>
+      </div>
+    </>
   );
 }
 

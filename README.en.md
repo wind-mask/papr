@@ -95,6 +95,7 @@ The core enhancements over upstream, following the storyline "subscribe → read
 
 - Connect to local loopback Ollama instances with zero API keys (`/api/tags` probe).
 - Route AI tasks across **Fast** and **Strong** models by task type so lightweight operations stay snappy and deep synthesis uses your best model.
+- Under **Settings → AI & Models**, set the context window (default 65,536 tokens) and maximum output (default 8,192 tokens) separately for each model slot. Match these values to the model’s limits. Papr reduces the output allowance based on estimated input size. A truncated briefing stays visible on the current page and is excluded from history.
 - Guard monthly spend with soft warnings, hard blocks (with a one-time **Allow Once** bypass), a token usage ledger with CSV export, and `papr ai status` / `papr ai usage` CLI commands.
 
 ### ⚙️ 8. Rule Engine — When / Then Automation ([#12](https://github.com/AmintaCCCP/papr/pull/12), [#13](https://github.com/AmintaCCCP/papr/pull/13))

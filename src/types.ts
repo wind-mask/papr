@@ -603,6 +603,8 @@ export interface AiSlotConfig {
   apiKey: string;
   model: string;
   baseUrl: string;
+  contextTokens: number;
+  maxOutputTokens: number;
 }
 
 export interface AiRoutingConfig {

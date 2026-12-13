@@ -3,7 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
+import { flattenFolderOptions } from "../lib/folderTree";
 import { useUi } from "../store";
+import { errorText } from "../lib/errors";
 import { renderMarkdown } from "../lib/markdown";
 import { isMac } from "../lib/platform";
 import { reportError, toast } from "../toast";
@@ -33,7 +35,11 @@ export default function AIBriefingView() {
   const qc = useQueryClient();
   const askAiAboutBriefing = useUi((s) => s.askAiAboutBriefing);
 
-  const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
+  const folders = useQuery({
+    queryKey: ["folders"],
+    queryFn: api.listFolders,
+    select: flattenFolderOptions,
+  });
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
   const briefings = useQuery({
     queryKey: ["ai-briefings"],
@@ -45,6 +51,7 @@ export default function AIBriefingView() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
+  const [incomplete, setIncomplete] = useState("");
   const runIdRef = useRef<string | null>(null);
 
   const list = briefings.data ?? [];
@@ -85,7 +92,7 @@ export default function AIBriefingView() {
         feedId: null,
         unreadOnly: false,
         starredOnly: false,
-        label: f?.name ?? t("smart.all"),
+        label: f?.path ?? t("smart.all"),
       };
     }
     if (scopeKey.startsWith("feed:")) {
@@ -109,6 +116,7 @@ export default function AIBriefingView() {
     runIdRef.current = runId;
     setStreaming(true);
     setStreamText("");
+    setIncomplete("");
     let sawError = false;
     try {
       const saved = await api.aiGenerateBriefing(
@@ -138,7 +146,11 @@ export default function AIBriefingView() {
         setSelectedId(saved.id);
       }
     } catch (e) {
-      if (!sawError) reportError(e);
+      const code = (e as { code?: string } | null)?.code;
+      if (code === "aiBriefingTruncated" || code === "aiBriefingInterrupted") {
+        // Keep the streamed text visible without treating it as saved history.
+        setIncomplete(errorText(e));
+      } else if (!sawError) reportError(e);
     } finally {
       if (runIdRef.current === runId) {
         runIdRef.current = null;
@@ -163,7 +175,12 @@ export default function AIBriefingView() {
     }
   };
 
-  const displayMarkdown = streaming ? streamText : activeBriefing?.content ?? "";
+  const showDraft = streaming || !!incomplete;
+  const displayMarkdown = showDraft ? streamText : activeBriefing?.content ?? "";
+  const selectBriefing = (id: number) => {
+    setIncomplete("");
+    setSelectedId(id);
+  };
   const renderedHtml = useMemo(
     () => (displayMarkdown ? renderMarkdown(displayMarkdown) : ""),
     [displayMarkdown],
@@ -209,7 +226,7 @@ export default function AIBriefingView() {
             <option value="starred">{t("smart.starred")}</option>
             {(folders.data ?? []).map((f) => (
               <option key={`folder-${f.id}`} value={`folder:${f.id}`}>
-                {f.name}
+                {f.path}
               </option>
             ))}
             {(feeds.data ?? []).map((f) => (
@@ -241,19 +258,19 @@ export default function AIBriefingView() {
           ) : (
             <div className="briefing-history-list">
               {list.map((b) => {
-                const isSel = !streaming && activeBriefing?.id === b.id;
+                const isSel = !showDraft && activeBriefing?.id === b.id;
                 return (
                   <div
                     key={b.id}
                     className={`briefing-history-item ${isSel ? "active" : ""}`}
                     role="button"
                     tabIndex={0}
-                    onClick={() => setSelectedId(b.id)}
+                    onClick={() => selectBriefing(b.id)}
                     onKeyDown={(e) => {
                       if (e.target !== e.currentTarget) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        setSelectedId(b.id);
+                        selectBriefing(b.id);
                       }
                     }}
                   >
@@ -283,7 +300,7 @@ export default function AIBriefingView() {
         </aside>
 
         <div className="briefing-content-scroll">
-          {!displayMarkdown && !streaming ? (
+          {!displayMarkdown && !showDraft ? (
             <div className="briefing-empty">
               <div className="glyph">
                 <Icon name="sparkle" size={24} />
@@ -297,7 +314,8 @@ export default function AIBriefingView() {
             </div>
           ) : (
             <article className="article reader-content briefing-article">
-              {!streaming && activeBriefing && (
+              {incomplete && <p className="ai-test-err" role="alert">{incomplete}</p>}
+              {!showDraft && activeBriefing && (
                 <div className="briefing-article-head">
                   <div>
                     <h1 className="article-title">{activeBriefing.title}</h1>

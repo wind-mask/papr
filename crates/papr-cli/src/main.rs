@@ -2483,13 +2483,15 @@ fn triage_ai_config(conn: &Connection) -> Result<ai::AiConfig, AxiError> {
             .map_err(db_err)
             .map(|v| v.unwrap_or_default())
     };
-    ai::AiConfig::new(
+    let mut cfg = ai::AiConfig::new(
         Some(get("ai_provider")?),
         Some(get("ai_api_key")?),
         Some(get("ai_model")?),
         Some(get("ai_base_url")?),
     )
-    .map_err(|e| AxiError::runtime(format!("AI is not configured: {e}")))
+    .map_err(|e| AxiError::runtime(format!("AI is not configured: {e}")))?;
+    cfg.limits = papr_core::models::AiTokenLimits::from_settings(conn, "");
+    Ok(cfg)
 }
 
 fn triage_run_status(conn: &Connection) -> Result<String, AxiError> {
@@ -2595,7 +2597,7 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                     &cfg,
                     &system,
                     &user,
-                    ai::CHAT_MAX_TOKENS,
+                    cfg.limits.max_output_tokens,
                 )
                 .await
                 .map_err(|e| AxiError::runtime(format!("AI request failed: {e}")))?;

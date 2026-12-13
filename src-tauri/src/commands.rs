@@ -2066,12 +2066,7 @@ pub(crate) fn summary_user_turn(title: &str, body: &str) -> String {
 
 /// Load the AI provider configuration from the settings table.
 pub(crate) fn load_ai_config(conn: &rusqlite::Connection) -> AppResult<AiConfig> {
-    AiConfig::new(
-        db::get_setting(conn, "ai_provider")?,
-        db::get_setting(conn, "ai_api_key")?,
-        db::get_setting(conn, "ai_model")?,
-        db::get_setting(conn, "ai_base_url")?,
-    )
+    read_ai_slot(conn, "")
 }
 
 /// Stream a chat completion to the webview `on_token` channel, then emit the
@@ -2282,20 +2277,17 @@ pub struct ResolvedAiCall {
 /// Read one model slot's settings. `prefix` is `""` for Strong (the legacy
 /// `ai_*` keys) or `"ai_fast_"` for Fast.
 fn read_ai_slot(conn: &rusqlite::Connection, prefix: &str) -> AppResult<AiConfig> {
-    let key = |name: &str| db::get_setting(conn, &format!("{prefix}{name}")).ok().flatten();
-    // The prefix names the routing slot; the ledger records this tier.
-    let tier = if prefix == "ai_fast_" {
-        AiTier::Fast
-    } else {
-        AiTier::Strong
-    };
-    AiConfig::new_for_tier(
-        key("ai_provider"),
-        key("ai_api_key"),
-        key("ai_model"),
-        key("ai_base_url"),
+    let key = |name: &str| db::get_setting(conn, &format!("{prefix}{name}"));
+    let tier = if prefix == "ai_fast_" { AiTier::Fast } else { AiTier::Strong };
+    let mut cfg = AiConfig::new_for_tier(
+        key("ai_provider")?,
+        key("ai_api_key")?,
+        key("ai_model")?,
+        key("ai_base_url")?,
         tier,
-    )
+    )?;
+    cfg.limits = AiTokenLimits::from_settings(conn, prefix);
+    Ok(cfg)
 }
 
 /// If a monthly cap is configured and recorded cloud spend has reached it,
@@ -2673,11 +2665,13 @@ fn slot_from_settings(conn: &rusqlite::Connection, prefix: &str) -> AiSlotConfig
             .flatten()
             .unwrap_or_default()
     };
+    let provider = key("ai_provider");
     AiSlotConfig {
-        provider: key("ai_provider"),
+        provider: if provider.is_empty() { "anthropic".into() } else { provider },
         api_key: key("ai_api_key"),
         model: key("ai_model"),
         base_url: key("ai_base_url"),
+        limits: AiTokenLimits::from_settings(conn, prefix),
     }
 }
 
@@ -2717,6 +2711,7 @@ fn validate_routing_config(config: &AiRoutingConfigDto) -> AppResult<()> {
         &[&config.strong]
     };
     for slot in slots {
+        slot.limits.validate()?;
         if !matches!(
             slot.provider.as_str(),
             "anthropic" | "openai" | "deepseek" | "ollama"
@@ -2736,8 +2731,12 @@ pub async fn ai_save_routing_config(
     state: State<'_, AppState>,
     config: AiRoutingConfigDto,
 ) -> AppResult<()> {
-    validate_routing_config(&config)?;
     let conn = state.db.lock().await;
+    save_routing_config(&conn, &config)
+}
+
+fn save_routing_config(conn: &rusqlite::Connection, config: &AiRoutingConfigDto) -> AppResult<()> {
+    validate_routing_config(config)?;
     let tx = conn.unchecked_transaction()?;
     for (prefix, slot) in [("", &config.strong), ("ai_fast_", &config.fast)] {
         for (name, value) in [
@@ -2745,6 +2744,8 @@ pub async fn ai_save_routing_config(
             ("ai_api_key", slot.api_key.as_str()),
             ("ai_model", slot.model.as_str()),
             ("ai_base_url", slot.base_url.as_str()),
+            ("ai_context_tokens", &slot.limits.context_tokens.to_string()),
+            ("ai_max_output_tokens", &slot.limits.max_output_tokens.to_string()),
         ] {
             db::set_setting(&tx, &format!("{prefix}{name}"), value)?;
         }
@@ -2902,13 +2903,15 @@ pub async fn ai_test(
         } else {
             AiTier::Strong
         };
-        AiConfig::new_for_tier(
+        let mut cfg = AiConfig::new_for_tier(
             provider.or_else(|| stored("ai_provider")),
             api_key.or_else(|| stored("ai_api_key")),
             model.or_else(|| stored("ai_model")),
             base_url.or_else(|| stored("ai_base_url")),
             tier,
-        )?
+        )?;
+        cfg.limits = AiTokenLimits::from_settings(&conn, prefix);
+        cfg
     };
     let http = state.http();
     ai::test_connection(&http, &cfg).await
@@ -3035,8 +3038,15 @@ pub async fn ai_ask(
 
     let http = state.http();
     let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    let result = stream_to_channel(
+        &http,
+        &resolved.cfg,
+        &system,
+        &user,
+        &on_token,
+        resolved.cfg.limits.max_output_tokens,
+    )
+    .await;
     match &result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
@@ -3131,12 +3141,10 @@ pub async fn ai_rate_articles(
     let user = format!("Rate each article in this JSON array:\n\n{payload}");
     let http = state.http();
     // The reply is one JSON array entry per input article — up to 40 of them.
-    // The translation-budget MAX_TOKENS (1024) truncates that once a model
-    // pretty-prints, and a truncated array can never parse, so give it the
-    // chat budget instead.
+    // Reserve room for pretty-printed JSON so the whole array can be parsed.
     let stamp = UsageStamp::new(&resolved);
     let outcome =
-        ai::complete_chat_cancellable(&http, &resolved.cfg, &system, &user, ai::CHAT_MAX_TOKENS, None)
+        ai::complete_chat_cancellable(&http, &resolved.cfg, &system, &user, ai::RATING_MAX_TOKENS, None)
             .await;
     match &outcome {
         Ok(o) => {
@@ -3294,9 +3302,15 @@ pub async fn ai_article_chat(
 
     let http = state.http();
     let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::CHAT_MAX_TOKENS)
-            .await;
+    let result = stream_to_channel(
+        &http,
+        &resolved.cfg,
+        &system,
+        &user,
+        &on_token,
+        resolved.cfg.limits.max_output_tokens,
+    )
+    .await;
     match &result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
@@ -3358,8 +3372,15 @@ pub async fn ai_digest(
 
     let http = state.http();
     let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    let result = stream_to_channel(
+        &http,
+        &resolved.cfg,
+        &system,
+        &user,
+        &on_token,
+        resolved.cfg.limits.max_output_tokens,
+    )
+    .await;
     match &result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
@@ -4046,7 +4067,7 @@ async fn ai_global_chat_inner(
             offered,
             allow_tool_calls,
             &mut sink,
-            ai::CHAT_MAX_TOKENS,
+            cfg.limits.max_output_tokens,
             Some(cancel.as_ref()),
         )
         .await
@@ -4101,7 +4122,7 @@ async fn ai_global_chat_inner(
                     &[],
                     false,
                     &mut fb_sink,
-                    ai::CHAT_MAX_TOKENS,
+                    cfg.limits.max_output_tokens,
                     Some(cancel.as_ref()),
                 )
                 .await
@@ -4339,30 +4360,40 @@ pub async fn ai_generate_briefing(
             on_token.send(AiEvent::Delta(tok.to_string())).is_ok()
         };
         let stamp = UsageStamp::new(&resolved);
-        let outcome = match ai::stream_chat_cancellable(
+        let outcome = match ai::stream_conversation(
             &http,
             &resolved.cfg,
             &system,
-            &user,
+            &[ai::ConversationMessage::User(user)],
+            &[],
+            false,
             &mut sink,
-            ai::CHAT_MAX_TOKENS,
+            resolved.cfg.limits.max_output_tokens,
             Some(cancel.as_ref()),
         )
         .await
         {
             Ok(o) => {
-                let status = usage_status(o.completed, cancel.is_cancelled());
+                let status = usage_status(o.completed && !o.text.trim().is_empty(), cancel.is_cancelled());
                 stamp.record(&*state.db.lock().await, o.usage, status);
                 o
             }
             Err(e) => {
                 stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
-                let _ = on_token.send(AiEvent::Error(e.to_string()));
                 return Err(e);
             }
         };
 
-        let saved = if outcome.completed && !cancel.is_cancelled() && !outcome.text.trim().is_empty() {
+        let saved = if !cancel.is_cancelled() {
+            if outcome.truncated {
+                return Err(AppError::code("aiBriefingTruncated"));
+            }
+            if !outcome.completed {
+                return Err(AppError::code("aiBriefingInterrupted"));
+            }
+            if outcome.text.trim().is_empty() {
+                return Err(AppError::code("aiBriefingEmpty"));
+            }
             let title = format!("{scope_label} · {days}d");
             let conn = state.db.lock().await;
             if cancel.is_cancelled() {
@@ -6592,7 +6623,7 @@ pub(crate) async fn run_triage_batch_inner(
             &resolved.cfg,
             &system,
             &user,
-            ai::CHAT_MAX_TOKENS,
+            resolved.cfg.limits.max_output_tokens,
             cancel.as_deref(),
         )
         .await;
@@ -7246,12 +7277,46 @@ mod tests {
     }
 
     #[test]
+    fn token_limits_follow_the_selected_slot_and_reject_invalid_updates() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        cloud_slot(&conn, "ai_fast_");
+        let mut config = AiRoutingConfigDto {
+            strong: slot_from_settings(&conn, ""),
+            fast_enabled: true,
+            fast: slot_from_settings(&conn, "ai_fast_"),
+            task_routes: BTreeMap::new(),
+            monthly_limit_usd: 10.0,
+            warn_pct: 80,
+            exceeded_policy: "block".into(),
+        };
+        assert_eq!(config.strong.limits.context_tokens, 65_536);
+        assert_eq!(config.strong.limits.max_output_tokens, 8_192);
+        config.strong.limits.max_output_tokens = 12_288;
+        config.fast.limits = AiTokenLimits { context_tokens: 16_384, max_output_tokens: 4096 };
+        config.task_routes.insert("briefing".into(), "fast".into());
+        save_routing_config(&conn, &config).unwrap();
+        let briefing = || resolve_ai_for_task(&conn, AiTaskKind::Briefing, false).unwrap().cfg.limits;
+        assert_eq!(briefing(), config.fast.limits);
+        assert_eq!(slot_from_settings(&conn, "ai_fast_").limits, config.fast.limits);
+        assert_eq!(load_ai_config(&conn).unwrap().limits, config.strong.limits);
+
+        config.strong.limits.max_output_tokens = 65_536;
+        config.fast.limits.max_output_tokens = 100;
+        assert!(save_routing_config(&conn, &config).is_err());
+        assert_eq!(briefing().max_output_tokens, 4096);
+        db::set_setting(&conn, "ai_fast_enabled", "false").unwrap();
+        assert_eq!(briefing().max_output_tokens, 12_288);
+    }
+
+    #[test]
     fn routing_config_ignores_a_blank_disabled_fast_slot() {
         let slot = |provider: &str| AiSlotConfig {
             provider: provider.to_string(),
             api_key: String::new(),
             model: String::new(),
             base_url: String::new(),
+            limits: AiTokenLimits::default(),
         };
         let config = |fast_enabled: bool, fast_provider: &str| AiRoutingConfigDto {
             strong: slot("anthropic"),

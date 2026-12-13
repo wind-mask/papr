@@ -4893,6 +4893,14 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   justify-content: space-between;
   gap: 12px;
 }
+.ai-limit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+}
+.ai-limit-footer .s-btn { flex-shrink: 0; }
 .ai-route-grid .settings-row { padding: 7px 0; }
 .ai-budget-card {
   border: 1px solid var(--hair);

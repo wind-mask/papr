@@ -761,6 +761,23 @@ impl BudgetStatus {
     }
 }
 
+/// Per-slot budgets in tokens, including both input and output in the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiTokenLimits {
+    pub context_tokens: u32,
+    pub max_output_tokens: u32,
+}
+
+impl Default for AiTokenLimits {
+    fn default() -> Self {
+        Self {
+            context_tokens: 65_536,
+            max_output_tokens: 8_192,
+        }
+    }
+}
+
 /// One model slot as the settings panel exchanges it with the backend.
 /// Deliberately NOT `Debug` — it carries the API key.
 #[derive(Clone, Serialize, Deserialize)]
@@ -770,6 +787,8 @@ pub struct AiSlotConfig {
     pub api_key: String,
     pub model: String,
     pub base_url: String,
+    #[serde(flatten)]
+    pub limits: AiTokenLimits,
 }
 
 /// The full routing/budget configuration exchanged by
