@@ -1287,9 +1287,11 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
             d.set("indexed", indexed);
             d.set("eligible", total);
             d.set("scopeDays", settings.scope_days);
-            d.help(vec![
-                "Download the built-in model in Settings → AI → Local semantic index".into(),
-            ]);
+            d.help(vec![match settings.engine.as_str() {
+                "builtin" if !ready => "Download the built-in model in Settings → AI → Local semantic index",
+                "disabled" => "Choose an available engine in Settings → AI → Local semantic index",
+                _ => "Run `papr search <query>` to use the vectors",
+            }.into()]);
             Ok(d.into_toon())
         }
         IndexCmd::Rebuild => {

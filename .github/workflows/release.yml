@@ -177,7 +177,7 @@ jobs:
           prerelease: false
           # Quoted as one shell-style argument: tauri-action tokenizes `args`
           # with string-argv and must hand Tauri a single valid JSON value.
-          args: ${{ matrix.args }} --config '{"build":{"beforeBuildCommand":""}}' ${{ env.EXTRA_BUILD_ARGS }}
+          args: ${{ matrix.args }} --config '{"build":{"beforeBuildCommand":""}}' ${{ env.EXTRA_BUILD_ARGS }} ${{ matrix.os == 'linux' && '-- --no-default-features' || '' }}
 
       # ---------------------------------------------------------------------
       # papr CLI — built from the same workspace, signed/notarized on macOS,
@@ -186,7 +186,7 @@ jobs:
       # Each leg runs on its native runner, so cli_target is the host triple —
       # no `rustup target add` needed.
       - name: Build papr CLI
-        run: cargo build --release -p papr-cli --target ${{ matrix.cli_target }}
+        run: cargo build --release -p papr-cli --target ${{ matrix.cli_target }} ${{ matrix.os == 'linux' && '--no-default-features' || '' }}
 
       # Skipped when no Apple certificate is configured — the CLI then ships
       # unsigned via the packaging/upload steps below, exactly like the

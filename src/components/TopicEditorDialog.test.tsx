@@ -180,4 +180,27 @@ describe("TopicEditorDialog", () => {
     expect(container.querySelectorAll(".topic-dialog-tags .tag")).toHaveLength(20);
     expect(container.textContent).toContain("Up to 20 seed tags");
   });
+
+  it("closes the editor and opens the AI settings section when turning on local vectors", async () => {
+    vi.useFakeTimers();
+    h.preview.mockResolvedValue({ ...noMatches, hasVectorEngine: false });
+    const onClose = vi.fn();
+    const events: string[] = [];
+    const onOpenSettings = (e: Event) => {
+      events.push((e as CustomEvent<string>).detail);
+    };
+    window.addEventListener("papr:open-settings", onOpenSettings);
+    try {
+      const { getByRole } = render(
+        <TopicEditorDialog topic={makeTopic(["rust"])} onSaved={() => {}} onClose={onClose} />,
+      );
+      await act(() => vi.advanceTimersByTimeAsync(450));
+      const cta = getByRole("button", { name: "Turn on" });
+      fireEvent.click(cta);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(["ai"]);
+    } finally {
+      window.removeEventListener("papr:open-settings", onOpenSettings);
+    }
+  });
 });

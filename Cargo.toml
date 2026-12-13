@@ -53,8 +53,8 @@ toon-format = { version = "0.5", default-features = false }
 # time (no system library, no runtime download of the *model*); the 118MB INT8
 # E5 weights are fetched on demand into the user data dir (embeddings.rs).
 # NOTE: ort 2.0.0-rc.15 publishes no prebuilt runtime for x86_64-apple-darwin,
-# so `builtin-embeddings` (papr-core) is opt-in and enabled per target by the
-# desktop/CLI crates — never on Intel macOS. `tokenizers` uses fancy-regex
+# so papr-core gates the runtime by target. The desktop and CLI enable the
+# feature by default except in builds for older glibc releases. `tokenizers` uses fancy-regex
 # instead of onig to avoid the C regex engine (its Unigram model still builds
 # the small esaxx C++ helper).
 ort = { version = "=2.0.0-rc.15", features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31"] }

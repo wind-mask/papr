@@ -622,7 +622,7 @@ export default function TopicEditorDialog({
                       // two must never hold a focus trap at once.
                       onClose();
                       window.dispatchEvent(
-                        new CustomEvent("papr:open-settings", { detail: "search" }),
+                        new CustomEvent("papr:open-settings", { detail: "ai" }),
                       );
                     }}
                   >

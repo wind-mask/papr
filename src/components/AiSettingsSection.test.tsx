@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AiSettingsSection from "./AiSettingsSection";
 import i18n from "../i18n";
-import type { AiRoutingConfig } from "../types";
+import type { AiRoutingConfig, EmbeddingIndexStatus } from "../types";
 
 const h = vi.hoisted(() => {
   if (
@@ -39,6 +39,7 @@ const h = vi.hoisted(() => {
 
   return {
     config,
+    embeddingGetStatus: vi.fn<() => Promise<EmbeddingIndexStatus>>(),
     getAiRoutingConfig: vi.fn(async () => config),
     saveAiRoutingConfig: vi.fn(async () => {}),
     getAiUsageSummary: vi.fn(async () => ({
@@ -68,6 +69,7 @@ vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
   return {
     ...actual,
+    embeddingGetStatus: h.embeddingGetStatus,
     getAiRoutingConfig: h.getAiRoutingConfig,
     saveAiRoutingConfig: h.saveAiRoutingConfig,
     getAiUsageSummary: h.getAiUsageSummary,
@@ -93,7 +95,20 @@ function renderSection() {
   );
 }
 
+const indexStatus: EmbeddingIndexStatus = {
+  engine: "builtin",
+  modelId: "builtin:multilingual-e5-small-q8",
+  builtinSupported: true,
+  modelReady: false,
+  downloading: false,
+  downloadPct: 0,
+  indexedCount: 0,
+  totalEligible: 5876,
+  paused: false,
+};
+
 beforeEach(() => {
+  h.embeddingGetStatus.mockResolvedValue(indexStatus);
   h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" };
   h.config.fast = {
     provider: "ollama",
@@ -113,6 +128,41 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("AiSettingsSection", () => {
+  it("does not offer an unsupported engine or show a stalled index for a stale choice", async () => {
+    h.embeddingGetStatus.mockResolvedValue({ ...indexStatus, builtinSupported: false });
+    const view = renderSection();
+    const engine = await view.findByLabelText(i18n.t("settings.ai.semanticEngine")) as HTMLSelectElement;
+    expect(engine.value).toBe("disabled");
+    expect(Array.from(engine.options, (o) => o.value)).toEqual(["ollama", "disabled"]);
+    expect(view.getByText(i18n.t("settings.ai.semanticUnsupported"))).toBeTruthy();
+    expect(view.queryByText(/5876/)).toBeNull();
+    expect(view.queryByText(i18n.t("settings.ai.semanticPause"))).toBeNull();
+    expect(view.queryByText(i18n.t("settings.ai.semanticRebuild"))).toBeNull();
+    expect(view.queryByText(i18n.t("settings.ai.semanticDownload"))).toBeNull();
+  });
+
+  it("offers the model download before indexing controls", async () => {
+    const view = renderSection();
+    await view.findByText(i18n.t("settings.ai.semanticDownload"));
+    expect(view.queryByText(i18n.t("settings.ai.semanticRebuild"))).toBeNull();
+    expect(view.queryByText(/5876/)).toBeNull();
+  });
+
+  it("shows Ollama progress even when this build has no built-in engine", async () => {
+    h.embeddingGetStatus.mockResolvedValue({
+      ...indexStatus,
+      engine: "ollama",
+      modelId: "ollama:test",
+      builtinSupported: false,
+      modelReady: true,
+      indexedCount: 16,
+    });
+    const view = renderSection();
+    await view.findByText(/16.*5876/);
+    expect(view.getByText(i18n.t("settings.ai.semanticPause"))).toBeTruthy();
+    expect(view.getByText(i18n.t("settings.ai.semanticRebuild"))).toBeTruthy();
+  });
+
   it("allows testing an Ollama slot with an empty API key", async () => {
     const { container } = renderSection();
     const provider = await waitFor(() => {

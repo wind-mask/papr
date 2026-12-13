@@ -154,4 +154,28 @@ describe("TopicHealthDialog", () => {
     fireEvent.click(getByText("#spam ×"));
     await waitFor(() => expect(h.toggle).toHaveBeenCalledWith(7, "spam", "unmute"));
   });
+
+  it("closes the dialog and opens the AI settings section when turning on local vectors", async () => {
+    h.health.mockResolvedValue(report({ hasVectorEngine: false }));
+    const onClose = vi.fn();
+    const events: string[] = [];
+    const onOpenSettings = (e: Event) => {
+      events.push((e as CustomEvent<string>).detail);
+    };
+    window.addEventListener("papr:open-settings", onOpenSettings);
+    try {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { findByRole } = render(
+        <QueryClientProvider client={qc}>
+          <TopicHealthDialog topicId={7} topicName="Agents" onClose={onClose} />
+        </QueryClientProvider>,
+      );
+      const cta = await findByRole("button", { name: "Turn on" });
+      fireEvent.click(cta);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(["ai"]);
+    } finally {
+      window.removeEventListener("papr:open-settings", onOpenSettings);
+    }
+  });
 });

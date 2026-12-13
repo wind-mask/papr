@@ -9,11 +9,6 @@ name = "papr_core"
 
 [features]
 default = []
-# In-process ONNX Runtime. Orthogonal to the rest of the search stack: with it
-# off the app still has Porter FTS, CJK trigram, Ollama embeddings, RRF and
-# related articles. `ort` 2.0.0-rc.15 has no prebuilt runtime for
-# x86_64-apple-darwin, so this feature is enabled per-target by the desktop and
-# CLI crates rather than globally.
 builtin-embeddings = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
@@ -39,8 +34,6 @@ chrono.workspace = true
 rand.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-ort = { workspace = true, optional = true }
-tokenizers = { workspace = true, optional = true }
 async-trait.workspace = true
 
 # Rule conditions: the `regex` operator compiles user patterns (memoised in
@@ -66,6 +59,23 @@ sha2 = "0.10"
 # push it far below any fixed ceiling on Linux).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Desktop targets with an ort prebuilt. Keep in sync with build.rs.
+[target.x86_64-unknown-linux-gnu.dependencies]
+ort = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+
+[target.aarch64-apple-darwin.dependencies]
+ort = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+
+[target.x86_64-pc-windows-msvc.dependencies]
+ort = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+
+[target.aarch64-pc-windows-msvc.dependencies]
+ort = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

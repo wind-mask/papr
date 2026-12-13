@@ -830,8 +830,10 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
   };
 
   const data = status.data;
-  const engine = data?.engine ?? "builtin";
-  const builtinSupported = data?.builtinSupported ?? true;
+  const builtinSupported = data?.builtinSupported === true;
+  // Older builds allowed selecting E5 even without the ONNX runtime.
+  const engine = data?.engine === "builtin" && !builtinSupported ? "disabled" : data?.engine;
+  const ready = engine !== "disabled" && data?.modelReady && !data.downloading;
   const scopeValue = scope.data ?? "90";
   const pct = Math.round(data?.indexedCount && data.totalEligible
     ? (data.indexedCount / data.totalEligible) * 100
@@ -840,7 +842,11 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
   return (
     <div className="settings-group">
       <h3 className="settings-group-title">{t("settings.ai.semanticTitle")}</h3>
-      <p className="settings-group-desc">{t("settings.ai.semanticDesc")}</p>
+      {data && (
+        <p className="settings-group-desc">
+          {t(builtinSupported ? "settings.ai.semanticDesc" : "settings.ai.semanticUnsupported")}
+        </p>
+      )}
       {status.isError && (
         <p className="settings-group-desc">
           {errorText(status.error)}{" "}
@@ -849,24 +855,21 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
           </button>
         </p>
       )}
-      <Row label={t("settings.ai.semanticEngine")}>
-        <Select
-          value={engine}
-          options={[
-            { value: "builtin", label: t("settings.ai.semanticEngineBuiltin") },
-            { value: "ollama", label: t("settings.ai.semanticEngineOllama") },
-            { value: "disabled", label: t("settings.ai.semanticEngineDisabled") },
-          ]}
-          onChange={(value) =>
-            run(
-              () =>
-                api
-                  .setSetting("embedding_engine", value)
-                  .then(() => qc.invalidateQueries({ queryKey: ["embedding-status"] })),
-            )
-          }
-        />
-      </Row>
+      {engine && (
+        <Row label={t("settings.ai.semanticEngine")}>
+          <Select
+            value={engine}
+            options={[
+              ...(builtinSupported
+                ? [{ value: "builtin", label: t("settings.ai.semanticEngineBuiltin") }]
+                : []),
+              { value: "ollama", label: t("settings.ai.semanticEngineOllama") },
+              { value: "disabled", label: t("settings.ai.semanticEngineDisabled") },
+            ]}
+            onChange={(value) => run(() => api.setSetting("embedding_engine", value))}
+          />
+        </Row>
+      )}
       <Row label={t("settings.ai.semanticScope")}>
         <Select
           value={scopeValue}
@@ -888,24 +891,24 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
         />
       </Row>
 
-      {!builtinSupported && (
-        <div className="settings-group-desc">
-          {t("settings.ai.semanticUnsupported")}
-        </div>
+      {engine !== "disabled" && data?.lastError && (
+        <div className="settings-group-desc" role="alert">{data.lastError}</div>
       )}
-      <div className="settings-group-desc" role="status">
-        {data?.lastError
-          ? data.lastError
-          : t("settings.ai.semanticIndexProgress", {
-              indexed: data?.indexedCount ?? 0,
-              total: data?.totalEligible ?? 0,
+      {ready && (
+        <>
+          <div className="settings-group-desc" role="status">
+            {t("settings.ai.semanticIndexProgress", {
+              indexed: data.indexedCount,
+              total: data.totalEligible,
               pct,
             })}
-      </div>
-      {data && data.totalEligible > 0 && (
-        <div className="semantic-progress" aria-hidden="true">
-          <span style={{ width: `${pct}%` }} />
-        </div>
+          </div>
+          {data.totalEligible > 0 && (
+            <div className="semantic-progress" aria-hidden="true">
+              <span style={{ width: `${pct}%` }} />
+            </div>
+          )}
+        </>
       )}
 
       <div className="semantic-actions">
@@ -921,7 +924,7 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
               : t("settings.ai.semanticDownload")}
           </button>
         )}
-        {engine === "builtin" && data?.modelReady && (
+        {engine === "builtin" && ready && (
           <>
             <span className="settings-group-desc">{t("settings.ai.semanticModelReady")}</span>
             <button
@@ -933,14 +936,11 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
             </button>
           </>
         )}
-        {engine !== "disabled" && (
+        {ready && (
           <>
             <button
               type="button"
               className="s-btn"
-              // Without loaded status we cannot know the current pause state,
-              // so toggling would guess (and always "pause").
-              disabled={!data}
               onClick={() =>
                 run(() => api.embeddingSetPaused(!data?.paused))
               }
@@ -950,7 +950,6 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
             <button
               type="button"
               className="s-btn"
-              disabled={!data}
               onClick={() => run(api.embeddingRebuildIndex)}
             >
               {t("settings.ai.semanticRebuild")}

@@ -307,6 +307,7 @@ jobs:
           args: >-
             ${{ startsWith(matrix.platform, 'macos') && format('--target {0}', matrix.target) || '' }}
             --config '{"build":{"beforeBuildCommand":""}}' ${{ env.EXTRA_BUILD_ARGS }}
+            ${{ matrix.platform == 'ubuntu-22.04' && '-- --no-default-features' || '' }}
 
       # upload-artifact can't consume tauri-action's artifactPaths output —
       # it is a JSON-array string, which v4 treats as one literal glob and

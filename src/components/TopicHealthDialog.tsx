@@ -315,7 +315,7 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
                       // stacked focus traps and Escape listeners fight.
                       onClose();
                       window.dispatchEvent(
-                        new CustomEvent("papr:open-settings", { detail: "search" }),
+                        new CustomEvent("papr:open-settings", { detail: "ai" }),
                       );
                     }}
                   >

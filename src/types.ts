@@ -675,7 +675,7 @@ export interface RelatedArticle {
 export interface EmbeddingIndexStatus {
   engine: "builtin" | "ollama" | "disabled";
   modelId: string;
-  /** False on builds/platforms without the ONNX runtime (Intel macOS). */
+  /** False on builds/platforms without the ONNX runtime. */
   builtinSupported: boolean;
   modelReady: boolean;
   downloading: boolean;

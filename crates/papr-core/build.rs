@@ -3,6 +3,23 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
+    println!("cargo:rustc-check-cfg=cfg(has_builtin_embeddings)");
+    // Match the prebuilt targets in Cargo.toml. Enabling a Cargo feature
+    // alone does not mean this target has the runtime.
+    let target = std::env::var("TARGET").unwrap();
+    if !cfg!(feature = "builtin-embeddings")
+        || !matches!(
+            target.as_str(),
+            "x86_64-unknown-linux-gnu"
+                | "aarch64-apple-darwin"
+                | "x86_64-pc-windows-msvc"
+                | "aarch64-pc-windows-msvc"
+        )
+    {
+        return;
+    }
+    println!("cargo:rustc-cfg=has_builtin_embeddings");
+
     // ONNX Runtime's CoreML shim (host_utils.mm.o / model.mm.o inside
     // `ort_sys`) calls `__isPlatformVersionAtLeast`, which only compiler-rt
     // provides, and the final macOS link does not add clang's runtime archive
@@ -10,9 +27,7 @@ fn main() {
     // binary that links the built-in engine fails with "Undefined symbols".
     // Link directives emitted here reach the final binary of every dependent,
     // so the desktop app and the CLI are both covered from one place.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
-        || std::env::var("CARGO_FEATURE_BUILTIN_EMBEDDINGS").is_err()
-    {
+    if target != "aarch64-apple-darwin" {
         return;
     }
     if let Ok(out) = Command::new("xcrun")

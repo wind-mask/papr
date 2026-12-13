@@ -88,7 +88,7 @@ The core enhancements over upstream, following the storyline "subscribe → read
 ### 🔍 6. Hybrid Semantic Search & CJK Trigram FTS5 ([#35](https://github.com/AmintaCCCP/papr/pull/35))
 
 - Search Chinese, Japanese, and Korean content accurately with CJK trigram FTS5 full-text indexing.
-- Combine lexical FTS5 with vector similarity via **Hybrid RRF (Reciprocal Rank Fusion)**, powered by offline multilingual ONNX embeddings (`multilingual-e5-small`, enabled on targets other than Intel macOS & Linux glibc 2.35) or an Ollama embedding backend.
+- Combine lexical FTS5 with vector similarity via **Hybrid RRF (Reciprocal Rank Fusion)**, powered by the built-in multilingual model (`multilingual-e5-small`, ~135 MB initial download) or Ollama. On Intel Macs and Linux releases built for Ubuntu 22.04, use Ollama for embeddings.
 - Index articles automatically in the background and surface a **Related Articles** strip while reading.
 
 ### 🎛️ 7. Zero-Key Ollama, Fast/Strong Routing & Budget Guardrails ([#33](https://github.com/AmintaCCCP/papr/pull/33))
@@ -211,6 +211,8 @@ pnpm install            # install frontend dependencies
 pnpm tauri dev          # run the desktop app in dev mode
 pnpm tauri build        # package the desktop app
 ```
+
+Linux x86_64 source builds enable the built-in engine by default and require glibc 2.38 or later. On older systems use `pnpm tauri build -- --no-default-features` and `cargo build --release -p papr-cli --no-default-features`. These builds retain keyword search and Ollama indexing.
 
 CLI build and tests:
 

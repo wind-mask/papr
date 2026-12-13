@@ -2590,7 +2590,7 @@ mod tests {
         let conn = conn();
         // Vector recall only runs for the *active* engine's model, so give the
         // test a real active engine and use its model id.
-        db::set_setting(&conn, crate::embeddings::SETTING_ENGINE, "builtin").unwrap();
+        set_embedding_engine(&conn, "ollama", "test-model");
         let active = EmbeddingSettings::from_conn(&conn).model_id();
         let article = seed_article(&conn, "drift", "Totally different headline", 1);
         set_tags(&conn, article, &["unrelated"]);

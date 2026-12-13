@@ -120,6 +120,9 @@ function useAppVersion(): string {
   return version;
 }
 
+const resolveSection = (id?: string) =>
+  id && SECTIONS.some((s) => s.id === id) ? id : "general";
+
 export default function SettingsDialog({
   onClose,
   onToast,
@@ -128,7 +131,10 @@ export default function SettingsDialog({
   onOpenMarketplace,
 }: Props) {
   const { t } = useTranslation();
-  const [section, setSection] = useState(initialSection ?? "general");
+  const [section, setSection] = useState(() => resolveSection(initialSection));
+  useEffect(() => {
+    setSection(resolveSection(initialSection));
+  }, [initialSection]);
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
   const windowRef = useRef<HTMLDivElement>(null);
   const version = useAppVersion();
@@ -150,7 +156,7 @@ export default function SettingsDialog({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
 
-  const cur = SECTIONS.find((s) => s.id === section)!;
+  const cur = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
   const feedCount = feeds.data?.length ?? 0;
 
   const subs: Record<string, string> = {

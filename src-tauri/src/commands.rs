@@ -1969,6 +1969,11 @@ pub async fn set_setting(
     key: String,
     value: String,
 ) -> AppResult<()> {
+    if key == crate::embeddings::SETTING_ENGINE && value == "builtin"
+        && !crate::embeddings::BUILTIN_SUPPORTED
+    {
+        return Err(AppError::code("embeddingModelNotReady"));
+    }
     let embedding_changed = matches!(
         key.as_str(),
         crate::embeddings::SETTING_ENGINE
@@ -1993,6 +1998,7 @@ pub async fn set_setting(
             db::set_setting(&conn, &key, &value)?;
         }
         if embedding_changed {
+            state.embeddings.wake.notify_one();
             // The saved config may now name a different embedding model.
             // Recompute drifted topic centroids with it and rematch in this
             // call, so vector recall does not silently disappear until the
@@ -2189,6 +2195,9 @@ pub async fn embedding_download_model(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<()> {
+    if !crate::embeddings::BUILTIN_SUPPORTED {
+        return Err(AppError::code("embeddingModelNotReady"));
+    }
     let manager = state.embeddings.clone();
     tauri::async_runtime::spawn(async move {
         let emitter = app.clone();
@@ -2240,15 +2249,23 @@ pub async fn embedding_set_paused(state: State<'_, AppState>, paused: bool) -> A
 
 #[tauri::command]
 pub async fn embedding_rebuild_index(state: State<'_, AppState>) -> AppResult<()> {
-    let model_id = {
-        let conn = state.db.lock().await;
-        let settings = EmbeddingSettings::from_conn(&conn);
-        db::delete_embeddings_for_model(&conn, &settings.model_id())?;
-        settings.model_id()
+    let settings = {
+        let conn = state.read().await;
+        EmbeddingSettings::from_conn(&conn)
     };
-    state.embeddings.invalidate();
+    // Test inference before deleting cached vectors. Constructing an Ollama
+    // client alone doesn't tell us whether the server has the selected model.
+    let model_id = settings.model_id();
+    let probe = crate::embeddings::build_passage_input("Papr", "", "", settings.uses_e5_prefix());
+    state.embeddings.embed_passages(&settings, &[probe]).await?;
+    {
+        let conn = state.db.lock().await;
+        if EmbeddingSettings::from_conn(&conn).model_id() != model_id {
+            return Err(AppError::code("embeddingModelNotReady"));
+        }
+        db::delete_embeddings_for_model(&conn, &model_id)?;
+    }
     state.embeddings.set_paused(false);
-    state.embeddings.wake.notify_waiters();
     log::info!("cleared embedding vectors for {model_id}; indexer woken");
     Ok(())
 }

@@ -89,7 +89,7 @@
 ### 🔍 6. 混合语义搜索与 CJK 全文检索([#35](https://github.com/AmintaCCCP/papr/pull/35))
 
 - 新增 CJK trigram FTS5 全文检索,解决中日韩分词漏检问题。
-- 内置离线多语言 ONNX 向量模型(`multilingual-e5-small`,Intel macOS 与 Linux glibc 2.35 除外),并支持接入 Ollama 向量后端。
+- 支持内置多语言模型 `multilingual-e5-small` 和 Ollama。内置模型首次下载约 135 MB，之后离线运行。Intel Mac 和面向 Ubuntu 22.04 的 Linux 发布包可使用 Ollama。
 - 关键词 + 向量混合 RRF 排序检索,配合后台增量索引器,并在阅读器内展示「相关文章」推荐条。
 
 ### 🧠 7. 免 Key Ollama、分级路由与月度预算([#33](https://github.com/AmintaCCCP/papr/pull/33))
@@ -213,6 +213,8 @@ pnpm install            # 安装前端依赖
 pnpm tauri dev          # 本地开发调试桌面应用
 pnpm tauri build        # 打包桌面应用
 ```
+
+Linux x86_64 源码构建默认启用内置模型，需要 glibc 2.38 或更高版本。旧系统请使用 `pnpm tauri build -- --no-default-features` 和 `cargo build --release -p papr-cli --no-default-features`。这些构建保留关键词检索和 Ollama 向量索引。
 
 CLI 编译与测试:
 

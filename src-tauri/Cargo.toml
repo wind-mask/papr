@@ -128,10 +128,7 @@ objc2-app-kit = { version = "0.3", features = ["NSColor", "NSWindow", "NSView", 
 # event is emitted on a mid-translation fallback switch.
 tauri = { version = "2", features = ["test"] }
 
-# `ort` 2.0.0-rc.15 ships no prebuilt ONNX Runtime for Intel macOS, and its
-# x86_64-unknown-linux-gnu build is linked against glibc >= 2.38 while this
-# project packages on Ubuntu 22.04 (glibc 2.35), so the built-in embedding
-# engine is opt-in only where `ort`'s prebuilt links: neither Intel macOS nor
-# Linux. Ollama + Porter/CJK/RRF/related stay available there.
-[target.'cfg(not(any(all(target_os = "macos", target_arch = "x86_64"), target_os = "linux")))'.dependencies]
-papr-core = { path = "../crates/papr-core", features = ["builtin-embeddings"] }
+# Ubuntu 22.04 packages use --no-default-features (ORT needs glibc 2.38).
+[features]
+default = ["builtin-embeddings"]
+builtin-embeddings = ["papr-core/builtin-embeddings"]

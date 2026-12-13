@@ -23,9 +23,12 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
-#[cfg(feature = "builtin-embeddings")]
+#[cfg(has_builtin_embeddings)]
 use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
+
+/// Compiled with an ONNX Runtime for the current target.
+pub const BUILTIN_SUPPORTED: bool = cfg!(has_builtin_embeddings);
 
 /// Stable id stored in `article_embeddings.model_id` for the built-in engine.
 pub const BUILTIN_E5_MODEL_ID: &str = "builtin:multilingual-e5-small-q8";
@@ -78,9 +81,9 @@ pub struct EmbeddingSettings {
 impl Default for EmbeddingSettings {
     fn default() -> Self {
         Self {
-            // Without the ONNX feature (Intel macOS) the built-in engine can
+            // Without the ONNX runtime the built-in engine can
             // never run, so default to off instead of a broken download CTA.
-            engine: if cfg!(feature = "builtin-embeddings") {
+            engine: if BUILTIN_SUPPORTED {
                 "builtin"
             } else {
                 "disabled"
@@ -98,7 +101,11 @@ impl EmbeddingSettings {
         let read = |key: &str| db::get_setting(conn, key).ok().flatten();
         let mut settings = Self::default();
         if let Some(engine) = read(SETTING_ENGINE) {
-            if matches!(engine.as_str(), "builtin" | "ollama" | "disabled") {
+            // A database can outlive the build that selected E5. Keep the
+            // stored choice intact for when a compatible build opens it again.
+            if matches!(engine.as_str(), "ollama" | "disabled")
+                || (engine == "builtin" && BUILTIN_SUPPORTED)
+            {
                 settings.engine = engine;
             }
         }
@@ -245,7 +252,7 @@ pub trait Embedder: Send + Sync {
     async fn embed_batch(&self, texts: &[String]) -> AppResult<Vec<Vec<f32>>>;
 }
 
-#[cfg(feature = "builtin-embeddings")]
+#[cfg(has_builtin_embeddings)]
 fn environment() -> AppResult<ort::environment::Environment> {
     // Serialise first-time init: ORT registers a process-global environment
     // inside `build()`, so a second racing build would fail. The mutex makes
@@ -267,19 +274,19 @@ fn environment() -> AppResult<ort::environment::Environment> {
 }
 
 /// The in-process multilingual E5 engine.
-#[cfg(feature = "builtin-embeddings")]
+#[cfg(has_builtin_embeddings)]
 pub struct BuiltinE5Embedder {
     model_id: String,
     inner: Arc<BuiltinInner>,
 }
 
-#[cfg(feature = "builtin-embeddings")]
+#[cfg(has_builtin_embeddings)]
 struct BuiltinInner {
     tokenizer: tokenizers::Tokenizer,
     session: std::sync::Mutex<ort::session::Session>,
 }
 
-#[cfg(feature = "builtin-embeddings")]
+#[cfg(has_builtin_embeddings)]
 impl BuiltinE5Embedder {
     pub fn load(model_dir: &Path) -> AppResult<Self> {
         let tokenizer = tokenizers::Tokenizer::from_file(model_dir.join(BUILTIN_TOKENIZER_FILE))
@@ -371,7 +378,7 @@ impl BuiltinE5Embedder {
     }
 }
 
-#[cfg(feature = "builtin-embeddings")]
+#[cfg(has_builtin_embeddings)]
 #[async_trait]
 impl Embedder for BuiltinE5Embedder {
     fn model_id(&self) -> &str {
@@ -468,6 +475,7 @@ struct ManagerInner {
     key: String,
     embedder: Option<Arc<dyn Embedder>>,
     last_error: Option<String>,
+    download_error: Option<String>,
 }
 
 /// Releases the `downloading` flag on drop, so a cancelled download future
@@ -522,6 +530,7 @@ impl EmbeddingManager {
                 key: String::new(),
                 embedder: None,
                 last_error: None,
+                download_error: None,
             }),
             wake: tokio::sync::Notify::new(),
         }
@@ -533,7 +542,7 @@ impl EmbeddingManager {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
-        self.wake.notify_waiters();
+        self.wake.notify_one();
     }
 
     pub fn is_paused(&self) -> bool {
@@ -548,9 +557,9 @@ impl EmbeddingManager {
         self.downloading.load(Ordering::SeqCst)
     }
 
-    fn set_error(&self, error: Option<String>) {
+    fn set_download_error(&self, error: Option<String>) {
         if let Ok(mut inner) = self.inner.write() {
-            inner.last_error = error;
+            inner.download_error = error;
         }
     }
 
@@ -574,46 +583,29 @@ impl EmbeddingManager {
                 return inner.embedder.clone();
             }
         }
-        let built = match settings.engine.as_str() {
+        let (built, load_error): (Option<Arc<dyn Embedder>>, _) = match settings.engine.as_str() {
+            #[cfg(has_builtin_embeddings)]
             "builtin" => {
-                #[cfg(feature = "builtin-embeddings")]
-                {
-                    if !builtin_model_files_ready(&self.model_dir) {
-                        // Not an error: the model is downloaded on demand. Do
-                        // NOT cache this `None` — a concurrent download may
-                        // finish right after the check, and a cached miss would
-                        // keep the engine unusable for the rest of the session.
-                        self.invalidate();
-                        return None;
-                    } else {
-                        match BuiltinE5Embedder::load(&self.model_dir) {
-                            Ok(embedder) => Some(Arc::new(embedder) as Arc<dyn Embedder>),
-                            Err(e) => {
-                                self.set_error(Some(e.to_string()));
-                                None
-                            }
-                        }
-                    }
+                // Don't cache a miss racing the completion of a download.
+                if !builtin_model_files_ready(&self.model_dir) {
+                    return None;
                 }
-                #[cfg(not(feature = "builtin-embeddings"))]
-                {
-                    let _ = &self.model_dir;
-                    None
+                match BuiltinE5Embedder::load(&self.model_dir) {
+                    Ok(embedder) => (Some(Arc::new(embedder)), None),
+                    Err(e) => (None, Some(e.to_string())),
                 }
             }
-            "ollama" => Some(Arc::new(OllamaEmbedder::new(
+            "ollama" => (Some(Arc::new(OllamaEmbedder::new(
                 &settings.ollama_url,
                 &settings.ollama_model,
                 self.http.clone(),
-            )) as Arc<dyn Embedder>),
-            _ => None,
+            ))), None),
+            _ => (None, None),
         };
         if let Ok(mut inner) = self.inner.write() {
             inner.key = key;
             inner.embedder = built.clone();
-            if built.is_some() {
-                inner.last_error = None;
-            }
+            inner.last_error = load_error;
         }
         built
     }
@@ -631,21 +623,27 @@ impl EmbeddingManager {
         indexed_count: i64,
         total_eligible: i64,
     ) -> EmbeddingIndexStatus {
-        let last_error = self
-            .inner
-            .read()
-            .ok()
-            .and_then(|inner| inner.last_error.clone());
+        let model_id = settings.model_id();
+        let last_error = self.inner.read().ok().and_then(|inner| {
+            if settings.engine == "builtin" && inner.download_error.is_some() {
+                inner.download_error.clone()
+            } else if inner.key == model_id {
+                inner.last_error.clone()
+            } else {
+                None
+            }
+        });
         EmbeddingIndexStatus {
             engine: settings.engine.clone(),
-            model_id: settings.model_id(),
-            builtin_supported: cfg!(feature = "builtin-embeddings"),
+            model_id,
+            builtin_supported: BUILTIN_SUPPORTED,
             model_ready: match settings.engine.as_str() {
                 "builtin" => {
-                    cfg!(feature = "builtin-embeddings")
+                    BUILTIN_SUPPORTED
                         && builtin_model_files_ready(&self.model_dir)
+                        && last_error.is_none()
                 }
-                "ollama" => true,
+                "ollama" => last_error.is_none(),
                 _ => false,
             },
             downloading: self.is_downloading(),
@@ -668,6 +666,9 @@ impl EmbeddingManager {
         &self,
         on_progress: F,
     ) -> AppResult<()> {
+        if !BUILTIN_SUPPORTED {
+            return Err(AppError::code("embeddingModelNotReady"));
+        }
         if self.downloading.swap(true, Ordering::SeqCst) {
             // A download is already running. This method returns the outcome of
             // a download, not "accepted", so a second caller must not be told
@@ -676,7 +677,7 @@ impl EmbeddingManager {
         }
         let _guard = DownloadFlagGuard(&self.downloading);
         self.download_pct.store(0f32.to_bits(), Ordering::SeqCst);
-        self.set_error(None);
+        self.set_download_error(None);
         on_progress(0.0);
         let result = self.download_builtin_inner(&on_progress).await;
         match &result {
@@ -684,9 +685,9 @@ impl EmbeddingManager {
                 self.download_pct.store(100f32.to_bits(), Ordering::SeqCst);
                 on_progress(100.0);
                 self.invalidate();
-                self.wake.notify_waiters();
+                self.wake.notify_one();
             }
-            Err(e) => self.set_error(Some(e.to_string())),
+            Err(e) => self.set_download_error(Some(e.to_string())),
         }
         result
     }
@@ -738,7 +739,14 @@ impl EmbeddingManager {
             armed: true,
         };
         let result: AppResult<u64> = async {
-            let mut response = self.http.get(url).send().await?;
+            // The feed client's short timeout also covers the entire body.
+            // Give the 118 MB weights their own budget while retaining the proxy.
+            let mut response = self
+                .http
+                .get(url)
+                .timeout(std::time::Duration::from_secs(30 * 60))
+                .send()
+                .await?;
             if !response.status().is_success() {
                 return Err(AppError::other(format!(
                     "model download failed: HTTP {} for {file_name}",
@@ -795,6 +803,7 @@ impl EmbeddingManager {
             }
         }
         self.invalidate();
+        self.set_download_error(None);
         Ok(())
     }
 
@@ -804,7 +813,10 @@ impl EmbeddingManager {
         let embedder = self.embedder(settings)?;
         let input = build_query_input(query, embedder.uses_e5_prefix());
         match embedder.embed_batch(&[input]).await {
-            Ok(mut vectors) => vectors.pop(),
+            Ok(mut vectors) => {
+                self.set_error_for(&key, None);
+                vectors.pop()
+            }
             Err(e) => {
                 self.set_error_for(&key, Some(e.to_string()));
                 None
@@ -871,6 +883,44 @@ impl EmbeddingManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_builtin_selection_respects_this_build_without_overwriting_settings() {
+        let conn = db::open(Path::new(":memory:")).unwrap();
+        db::set_setting(&conn, SETTING_ENGINE, "builtin").unwrap();
+        let settings = EmbeddingSettings::from_conn(&conn);
+        assert_eq!(settings.engine, if BUILTIN_SUPPORTED { "builtin" } else { "disabled" });
+        assert_eq!(db::get_setting(&conn, SETTING_ENGINE).unwrap().as_deref(), Some("builtin"));
+
+        db::set_setting(&conn, SETTING_ENGINE, "ollama").unwrap();
+        assert_eq!(EmbeddingSettings::from_conn(&conn).engine, "ollama");
+    }
+
+    #[test]
+    fn model_files_do_not_imply_a_working_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = EmbeddingManager::new(dir.path().into(), reqwest::Client::new());
+        let builtin = EmbeddingSettings { engine: "builtin".into(), ..Default::default() };
+        assert!(!manager.status(&builtin, 0, 5876).model_ready);
+        for file in [BUILTIN_TOKENIZER_FILE, BUILTIN_MODEL_FILE] {
+            std::fs::write(dir.path().join(file), b"invalid").unwrap();
+        }
+        assert!(manager.embedder(&builtin).is_none());
+        let status = manager.status(&builtin, 0, 5876);
+        assert!(!status.model_ready);
+        assert_eq!(status.last_error.is_some(), BUILTIN_SUPPORTED);
+        let ollama = EmbeddingSettings { engine: "ollama".into(), ..Default::default() };
+        assert!(manager.status(&ollama, 0, 5876).last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn resume_wakes_the_indexer_even_between_ticks() {
+        let manager = EmbeddingManager::new(PathBuf::new(), reqwest::Client::new());
+        manager.set_paused(false);
+        tokio::time::timeout(std::time::Duration::from_secs(1), manager.wake.notified())
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn embedding_blob_roundtrip_and_l2_normalize() {

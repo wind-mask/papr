@@ -411,7 +411,10 @@ export default function CommandPalette({
                   ? t("commandPalette.searchError")
                   : searchMode === "semantic" &&
                       indexStatus.data && !indexStatus.data.modelReady
-                    ? t("commandPalette.semanticNeedsModel")
+                    ? indexStatus.data.engine === "builtin" &&
+                        indexStatus.data.builtinSupported !== false && !indexStatus.data.lastError
+                      ? t("commandPalette.semanticNeedsModel")
+                      : t("commandPalette.semanticUnavailable")
                     : searchMode === "semantic"
                       ? t("commandPalette.semanticEmpty")
                       : t("commandPalette.noResults")}

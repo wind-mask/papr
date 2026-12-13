@@ -284,10 +284,19 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
         let conn = state.read().await;
         EmbeddingSettings::from_conn(&conn)
     };
-    if settings.engine == "disabled" || state.embeddings.embedder(&settings).is_none() {
+    if settings.engine == "disabled" {
         return 0;
     }
     let model_id = settings.model_id();
+    if state.embeddings.embedder(&settings).is_none() {
+        // Files can exist but fail to load. Surface the failure even though
+        // we never reached the first inference batch.
+        let status = state.embeddings.status(&settings, 0, 0);
+        if status.last_error.is_some() {
+            let _ = app.emit("embedding:index-progress", status);
+        }
+        return 0;
+    }
     let batch = {
         let conn = state.read().await;
         db::list_articles_needing_embedding(&conn, &model_id, settings.scope_days, EMBEDDING_BATCH)
@@ -388,13 +397,14 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
         });
     }
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(12)).await;
+        let mut delay = Duration::from_secs(12);
         loop {
             let state = app.state::<AppState>();
             tokio::select! {
-                _ = tokio::time::sleep(EMBEDDING_TICK) => {}
+                _ = tokio::time::sleep(delay) => {}
                 _ = state.embeddings.wake.notified() => {}
             }
+            delay = EMBEDDING_TICK;
             // Drain up to a few batches per wake, then yield to the refresh
             // scheduler and UI. A paused indexer stops between batches.
             for _ in 0..4 {
