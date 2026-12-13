@@ -135,8 +135,8 @@ Choose a global or folder prompt under **Settings → AI & Models → AI triage*
 
 ### 🌐 10. Local RSSHub Engine & Route Marketplace ([#6](https://github.com/AmintaCCCP/papr/pull/6), [#7](https://github.com/AmintaCCCP/papr/pull/7), [#8](https://github.com/AmintaCCCP/papr/pull/8), [#19](https://github.com/AmintaCCCP/papr/pull/19))
 
-- Install `rsshub@latest` live via Bun + npm with one-click updates — replacing the stale prebuilt CI engine and public-instance rate limits.
-- Switch between **standard** and **browser** modes: the latter bundles a headless Chromium, so anti-bot routes run without a system Chrome.
+- The local engine prefers a compatible system Node.js or Bun and installs a private Bun fallback when needed. pnpm, npm or Bun installs RSSHub dependencies in an isolated app directory.
+- Browser routes use a verified `CHROMIUM_EXECUTABLE_PATH`, system Chromium / Chrome or compatible Patchright cache. If none works, install Chromium in Settings. Uninstall removes only Papr-managed files.
 - Browse an offline marketplace of **4,000+ routes** with search, category filters, pre-filled parameter forms, and one-click test / install / subscribe.
 - Configure the npm China mirror out of the box for smooth installs in mainland China.
 

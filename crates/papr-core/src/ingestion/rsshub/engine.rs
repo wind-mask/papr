@@ -1,4 +1,4 @@
-//! The local RSSHub engine — an in-app Bun + official `rsshub@latest` npm
+//! The local RSSHub engine — the official `rsshub@latest` npm
 //! package runtime executed on the user's machine, so `rsshub://` subscriptions
 //! never depend on a hosted RSSHub instance (public instances rate-limit and
 //! blacklist; local execution is the whole point of the feature).
@@ -11,7 +11,7 @@
 //! ```text
 //! <engine_root>/engine.json                { version: "2", flavor, rsshubVersion, bunVersion, installedAt }
 //! <engine_root>/engine.log                 the engine's stdout/stderr, appended per run
-//! <engine_root>/bin/bun                    single-file Bun binary (bin/bun.exe on Windows)
+//! <engine_root>/bin/bun                    optional fallback Bun binary (bin/bun.exe on Windows)
 //! <engine_root>/app/package.json           {"name":"papr-rsshub-engine","private":true}
 //! <engine_root>/app/server.mjs             boots rsshub/dist-lib/magpie-server.mjs
 //! <engine_root>/app/node_modules/rsshub/   official npm package
@@ -26,7 +26,10 @@
 //! spawn pins `LISTEN_INADDR_ANY=0` *after* the user's variables (RSSHub's
 //! own default is to bind every interface).
 
+mod host;
 use crate::error::{AppError, AppResult};
+use host::Host;
+pub use host::Tool;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -47,7 +50,7 @@ pub const CODE_ENGINE_START: &str = "rsshubEngineStart";
 pub const CODE_ROUTE_FETCH: &str = "rsshubRouteFetch";
 pub const CODE_ENV_TOO_LARGE: &str = "rsshubEngineEnvTooLarge";
 
-/// Engine disk-layout format version ("2" for Bun + npm rsshub layout).
+/// Engine disk-layout format version ("2" for local npm rsshub layout).
 const ENGINE_FORMAT_VERSION: &str = "2";
 
 const NPM_REGISTRY_DEFAULT: &str = "https://registry.npmjs.org";
@@ -93,7 +96,7 @@ const MAX_REGISTRY_JSON_BYTES: usize = 4 * 1024 * 1024;
 /// Hard cap on Bun `SHASUMS256.txt` responses.
 const MAX_SHASUMS_BYTES: usize = 256 * 1024;
 
-/// How Bun install/update subprocesses should route outbound network requests,
+/// How engine install/update subprocesses should route outbound network requests,
 /// matching Papr's persisted `net_proxy` setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineProxyMode {
@@ -114,7 +117,7 @@ impl EngineProxyMode {
 
 /// Environment variables the engine process may inherit. Everything else is
 /// stripped: the child runs arbitrary scraping code with credentials the user
-/// typed into the marketplace, so it gets the minimum needed to run Bun and
+/// typed into the marketplace, so it gets the minimum needed to run RSSHub and
 /// reach the internet (proxy variables included — routes behind a corporate
 /// proxy need the same egress as the rest of the app, and `PROXY_URI` is
 /// RSSHub's own proxy setting).
@@ -226,11 +229,9 @@ fn platform_arg_max() -> Option<usize> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {
-    /// Engine format version — `"2"` for the Bun + npm `rsshub` layout.
+    /// Engine format version — `"2"` for the local npm `rsshub` layout.
     pub version: String,
-    /// `"standard"` (Bun + RSSHub only; browser routes are gated in the
-    /// marketplace) or `"browser"` (also ships a headless Chromium under
-    /// `<engine_root>/browser` for `requirePuppeteer` routes).
+    /// Tracks ownership of managed Chromium only, independently of host tools.
     #[serde(default)]
     pub flavor: String,
     /// Installed `rsshub` npm package version.
@@ -239,6 +240,9 @@ pub struct EngineInfo {
     /// Bundled Bun runtime version.
     #[serde(default, alias = "nodeVersion", alias = "node_version")]
     pub bun_version: String,
+    /// Installer used for the last successful update. Absent on older installs.
+    #[serde(default)]
+    pub installer: Option<Tool>,
     /// RFC3339 timestamp when this engine was installed or updated.
     #[serde(default, alias = "installed_at")]
     pub installed_at: String,
@@ -260,6 +264,8 @@ pub struct EngineStatus {
     pub running: bool,
     pub port: Option<u16>,
     pub info: Option<EngineInfo>,
+    pub runtime: Option<Tool>,
+    pub browser: Option<Tool>,
 }
 
 /// What `engine_check_update` reports to the settings UI.
@@ -273,6 +279,8 @@ pub struct EngineUpdateInfo {
 
 /// The live engine process and its idle bookkeeping. `None` when stopped.
 struct Running {
+    runtime: Tool,
+    browser: Option<Tool>,
     child: Child,
     port: u16,
     last_used: Instant,
@@ -282,12 +290,13 @@ struct Running {
 
 /// Manages the installed engine under one root directory and its process.
 pub struct EngineManager {
+    host: Host,
     root: PathBuf,
     running: std::sync::Arc<Mutex<Option<Running>>>,
     /// Serializes cold starts and install/uninstall mutations. The `running`
     /// slot must not be held across the up-to-a-minute start budget (the
     /// `engine_status` command polls it), so this separate lock stops
-    /// concurrent `ensure()` callers from each spawning a Bun process and stops
+    /// concurrent `ensure()` callers from each spawning a process and stops
     /// installs/uninstalls from racing a cold start.
     spawn_lock: std::sync::Arc<Mutex<()>>,
     /// Serializes install/uninstall mutations with each other while leaving
@@ -302,6 +311,7 @@ impl EngineManager {
     /// exist yet (nothing installed).
     pub fn new(root: PathBuf) -> Self {
         Self {
+            host: Host::discover(),
             root,
             running: std::sync::Arc::new(Mutex::new(None)),
             spawn_lock: std::sync::Arc::new(Mutex::new(())),
@@ -349,9 +359,7 @@ impl EngineManager {
         if info.version != ENGINE_FORMAT_VERSION {
             return None;
         }
-        if !is_regular_file(&Self::bun_bin(&self.root))
-            || !is_regular_file(&Self::server_mjs(&self.root))
-            || !Self::rsshub_dir(&self.root).is_dir()
+        if !is_regular_file(&Self::server_mjs(&self.root)) || !Self::rsshub_dir(&self.root).is_dir()
         {
             return None;
         }
@@ -364,23 +372,67 @@ impl EngineManager {
 
     /// Current status for the settings UI.
     pub async fn status(&self) -> EngineStatus {
+        self.status_with_browser(None).await
+    }
+
+    pub async fn status_with_browser(&self, path: Option<&str>) -> EngineStatus {
         let info = self.info();
-        let (running, port) = {
+        {
             let mut guard = self.running.lock().await;
-            match guard.as_mut() {
-                Some(r) => (
-                    r.child.try_wait().map(|s| s.is_none()).unwrap_or(false),
-                    Some(r.port),
-                ),
-                None => (false, None),
+            if let Some(r) = guard.as_mut() {
+                if matches!(r.child.try_wait(), Ok(None)) {
+                    return EngineStatus {
+                        installed: true,
+                        running: true,
+                        port: Some(r.port),
+                        info,
+                        runtime: Some(r.runtime.clone()),
+                        browser: r.browser.clone(),
+                    };
+                }
             }
-        };
-        EngineStatus {
-            installed: info.is_some(),
-            running,
-            port,
-            info,
         }
+        let mut runtime = None;
+        let mut browser = None;
+        if let Some(info) = &info {
+            let app = Self::app_dir(&self.root);
+            runtime = self
+                .host
+                .runtimes(&self.root, &app, info)
+                .await
+                .into_iter()
+                .next();
+            if let Some(tool) = &runtime {
+                browser = self.detect_browser(tool, info, path).await;
+            }
+        }
+        EngineStatus {
+            installed: runtime.is_some(),
+            running: false,
+            port: None,
+            info,
+            runtime,
+            browser,
+        }
+    }
+
+    async fn detect_browser(
+        &self,
+        runtime: &Tool,
+        info: &EngineInfo,
+        path: Option<&str>,
+    ) -> Option<Tool> {
+        let bundled = info
+            .is_browser_flavor()
+            .then(|| Self::browser_dir(&self.root));
+        self.host
+            .browser(
+                runtime,
+                &Self::app_dir(&self.root),
+                path,
+                bundled.as_deref(),
+            )
+            .await
     }
 
     /// Make sure the engine is running and return its loopback port.
@@ -423,7 +475,7 @@ impl EngineManager {
     }
 
     /// The slow path behind [`ensure`](Self::ensure): validate the install,
-    /// spawn `<root>/bin/bun run <root>/app/server.mjs`, wait for health.
+    /// start server.mjs with a compatible runtime and wait for health.
     /// `budget` is a parameter so tests can exercise the failure path without
     /// waiting the full start budget.
     async fn cold_start(
@@ -434,21 +486,49 @@ impl EngineManager {
         let info = self
             .info()
             .ok_or_else(|| AppError::code(CODE_ENGINE_MISSING))?;
-        let bun_bin = Self::bun_bin(&self.root);
-        let server_mjs = Self::server_mjs(&self.root);
-        let app_dir = Self::app_dir(&self.root);
-        if !is_regular_file(&bun_bin) || !is_regular_file(&server_mjs) {
-            log::error!(
-                "rsshub engine: runtime or entry missing under {}",
-                self.root.display()
-            );
-            return Err(AppError::code(CODE_ENGINE_MISSING));
+        let app = Self::app_dir(&self.root);
+        let mut failure = AppError::code(CODE_ENGINE_MISSING);
+        for runtime in self.host.runtimes(&self.root, &app, &info).await {
+            let browser = self
+                .detect_browser(
+                    &runtime,
+                    &info,
+                    user_env.get("CHROMIUM_EXECUTABLE_PATH").map(String::as_str),
+                )
+                .await;
+            match self.start_with(runtime, browser, user_env, budget).await {
+                Ok(port) => return Ok(port),
+                Err(err) => failure = err,
+            }
         }
+        Err(failure)
+    }
 
+    async fn start_with(
+        &self,
+        runtime: Tool,
+        browser: Option<Tool>,
+        user_env: &BTreeMap<String, String>,
+        budget: Duration,
+    ) -> AppResult<u16> {
+        let app_dir = Self::app_dir(&self.root);
         let port = free_port()
             .map_err(|e| AppError::other(format!("rsshub engine: no free port: {e}")))?;
         // Enforce the execve size budget before touching the log files.
-        let child_env = build_child_env(user_env, port, &self.root, info.is_browser_flavor())?;
+        let mut env = user_env.clone();
+        env.remove("CHROMIUM_EXECUTABLE_PATH");
+        if let Some(tool) = &browser {
+            env.insert(
+                "CHROMIUM_EXECUTABLE_PATH".into(),
+                tool.path.to_string_lossy().into_owned(),
+            );
+        }
+        let child_env = build_child_env(
+            &env,
+            port,
+            &self.root,
+            browser.as_ref().is_some_and(|b| b.bundled),
+        )?;
         let log_path = self.root.join("engine.log");
 
         // The log file is opened twice (stdout + stderr share it in append
@@ -462,30 +542,19 @@ impl EngineManager {
             .try_clone()
             .map_err(|e| AppError::other(format!("rsshub engine: open log: {e}")))?;
 
-        let mut cmd = tokio::process::Command::new(&bun_bin);
-        cmd.current_dir(&app_dir)
-            .arg("run")
-            .arg(&server_mjs)
-            .env_clear()
-            // Keep an open stdin pipe held by `Running.child`: `magpie-server.mjs`
-            // exits immediately on stdin EOF/close when `RSSHUB_MAGPIE_HOST=1`,
-            // which otherwise kills the engine at launch inside GUI apps whose
-            // inherited stdin is `/dev/null`.
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::from(log_out))
-            .stderr(std::process::Stdio::from(log_err))
-            .kill_on_drop(true);
-        for (k, v) in &child_env {
-            cmd.env(k, v);
-        }
-
         log::info!(
             "rsshub engine: starting {} on 127.0.0.1:{port}",
-            bun_bin.display()
+            runtime.path.display()
         );
-        let child = cmd.spawn().map_err(|e| map_spawn_error(&e))?;
+        let mut child = runtime
+            .server(&app_dir)
+            .envs(child_env)
+            .stdout(std::process::Stdio::from(log_out))
+            .stderr(std::process::Stdio::from(log_err))
+            .spawn()
+            .map_err(|e| map_spawn_error(&e))?;
 
-        if wait_healthy(port, budget).await {
+        if host::healthy_child(&mut child, port, budget).await {
             let mut guard = self.running.lock().await;
             if let Some(existing) = guard.as_mut() {
                 if existing
@@ -503,6 +572,8 @@ impl EngineManager {
             }
             let watcher = spawn_idle_watcher(self.running.clone(), log_path);
             *guard = Some(Running {
+                runtime,
+                browser,
                 child,
                 port,
                 last_used: Instant::now(),
@@ -511,7 +582,6 @@ impl EngineManager {
             return Ok(port);
         }
 
-        let mut child = child;
         let _ = child.kill().await;
         let _ = child.wait().await;
         log::error!("rsshub engine: did not become healthy within budget; see engine.log");
@@ -572,9 +642,8 @@ impl EngineManager {
         struct NpmLatest {
             version: String,
         }
-        let parsed: NpmLatest = serde_json::from_slice(&buf).map_err(|e| {
-            AppError::other(format!("rsshub engine: parse registry metadata: {e}"))
-        })?;
+        let parsed: NpmLatest = serde_json::from_slice(&buf)
+            .map_err(|e| AppError::other(format!("rsshub engine: parse registry metadata: {e}")))?;
         let latest_version = parsed.version.trim().to_string();
         if latest_version.is_empty() {
             return Err(AppError::other(
@@ -593,7 +662,7 @@ impl EngineManager {
         })
     }
 
-    /// Install or update the Bun + `rsshub` engine under `<engine_root>`.
+    /// Install or update the local `rsshub` engine under `<engine_root>`.
     ///
     /// `target_version` is the version the user confirmed in the settings UI;
     /// `None` (first install) resolves `latest` at install time. A confirmed
@@ -642,9 +711,6 @@ impl EngineManager {
         let prev_info = self.info();
         let had_v2_browser = prev_info.as_ref().is_some_and(|i| i.is_browser_flavor());
 
-        let bun_version = ensure_bun(&self.root, client, use_cn_mirror).await?;
-        let bun_bin = Self::bun_bin(&self.root);
-
         let stamp = format!(
             "{}-{}",
             std::process::id(),
@@ -656,86 +722,39 @@ impl EngineManager {
         let _ = std::fs::remove_dir_all(&staging_browser);
 
         let stage_result = async {
-            std::fs::create_dir_all(&staging_app)
-                .map_err(|e| AppError::other(format!("rsshub engine: create staging app: {e}")))?;
-            std::fs::write(staging_app.join("package.json"), APP_PACKAGE_JSON)
-                .map_err(|e| AppError::other(format!("rsshub engine: write package.json: {e}")))?;
-
-            let registry_arg = format!(
-                "--registry={}",
-                if use_cn_mirror {
-                    NPM_REGISTRY_CN
-                } else {
-                    NPM_REGISTRY_DEFAULT
-                }
-            );
-
-            let mut cmd = bun_command(&bun_bin, Some(&staging_app), proxy);
-            cmd.args(["add", &rsshub_spec, "--exact", &registry_arg])
-                .env("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")
-                .env("PUPPETEER_SKIP_DOWNLOAD", "1")
-                .env("PUPPETEER_SKIP_CHROMIUM_DOWNLOAD", "1");
-
-            log::info!(
-                "rsshub engine: installing {rsshub_spec} in staging via {} ({registry_arg})",
-                bun_bin.display()
-            );
-            let output = run_bun(cmd, "run bun add", BUN_INSTALL_BUDGET).await?;
-            if !output.status.success() {
-                return Err(format_cmd_failure(&format!("bun add {rsshub_spec}"), &output));
-            }
-
-            let staged_server = staging_app.join("server.mjs");
-            std::fs::write(&staged_server, APP_SERVER_MJS)
-                .map_err(|e| AppError::other(format!("rsshub engine: write server.mjs: {e}")))?;
-
-            let rsshub_version = read_installed_rsshub_version_in(&staging_app)?;
-            let staged_entry = staging_app
-                .join("node_modules")
-                .join("rsshub")
-                .join("dist-lib")
-                .join("magpie-server.mjs");
-            if !is_regular_file(&staged_server) || !is_regular_file(&staged_entry) {
-                return Err(AppError::other(
-                    "rsshub engine: staged install is missing server entrypoint",
-                ));
-            }
-
-            if let Some(want) = target_version {
-                if compare_npm_versions(&rsshub_version, want) != Ordering::Equal {
-                    return Err(AppError::other(format!(
-                        "rsshub engine: registry installed rsshub {rsshub_version}, expected {want}"
-                    )));
-                }
-            }
-            if let Some(cur) = prev_info.as_ref().map(|i| i.rsshub_version.as_str()) {
-                if compare_npm_versions(&rsshub_version, cur) == Ordering::Less {
-                    return Err(AppError::other(format!(
-                        "rsshub engine: refusing to downgrade rsshub {cur} -> {rsshub_version}"
-                    )));
-                }
-            }
+            let request = host::InstallRequest {
+                client,
+                mirror: use_cn_mirror,
+                proxy,
+                spec: &rsshub_spec,
+                target: target_version,
+                current: prev_info.as_ref().map(|i| i.rsshub_version.as_str()),
+            };
+            let (runtime, installer, rsshub_version) =
+                self.host.install(&self.root, &staging_app, &request).await?;
 
             let browser_dir = Self::browser_dir(&self.root);
             let v1_browser_dir = self.root.join("1").join("browser");
             let mut browser_plan = BrowserPlan::None;
             let flavor = if browser_dir.exists() {
-                if verify_browser_usable(&bun_bin, &staging_app, &browser_dir).await? {
+                if host::managed_browser(&runtime, &staging_app, &browser_dir).await? {
                     "browser".to_string()
-                } else if had_v2_browser {
+                } else if had_v2_browser
+                    && self.host.browser(&runtime, &staging_app, None, None).await.is_none()
+                {
                     log::info!(
                         "rsshub engine: existing Chromium needs refresh for updated patchright"
                     );
                     if std::fs::create_dir_all(&staging_browser).is_ok()
                         && run_patchright_install_chromium(
-                            &bun_bin,
+                            &runtime,
                             &staging_app,
                             &staging_browser,
                             proxy,
                         )
                         .await
                         .is_ok()
-                        && verify_browser_usable(&bun_bin, &staging_app, &staging_browser).await?
+                        && host::managed_browser(&runtime, &staging_app, &staging_browser).await?
                     {
                         browser_plan = BrowserPlan::SwapStaging(staging_browser.clone());
                         "browser".to_string()
@@ -752,7 +771,7 @@ impl EngineManager {
                     "standard".to_string()
                 }
             } else if v1_browser_dir.exists() {
-                if verify_browser_usable(&bun_bin, &staging_app, &v1_browser_dir).await? {
+                if host::managed_browser(&runtime, &staging_app, &v1_browser_dir).await? {
                     browser_plan = BrowserPlan::MigrateV1(v1_browser_dir);
                     "browser".to_string()
                 } else {
@@ -769,11 +788,12 @@ impl EngineManager {
                 version: ENGINE_FORMAT_VERSION.to_string(),
                 flavor,
                 rsshub_version,
-                bun_version,
+                bun_version: if runtime.bundled { runtime.version.clone() } else { String::new() },
+                installer: Some(installer),
                 installed_at: chrono::Utc::now().to_rfc3339(),
             };
             // Everything is staged and validated: only now stop the running
-            // engine, so a failed download or `bun add` leaves it serving.
+            // engine, so a failed download or package installation leaves it serving.
             let _spawn = self.spawn_lock.lock().await;
             self.shutdown().await;
             publish_staged_install(&self.root, &staging_app, browser_plan, &info, &stamp)?;
@@ -801,10 +821,16 @@ impl EngineManager {
         let mut info = self
             .info()
             .ok_or_else(|| AppError::code(CODE_ENGINE_MISSING))?;
-        let bun_bin = Self::bun_bin(&self.root);
         let app_dir = Self::app_dir(&self.root);
-        if !is_regular_file(&bun_bin) || !Self::rsshub_dir(&self.root).is_dir() {
-            return Err(AppError::code(CODE_ENGINE_MISSING));
+        let runtime = self
+            .host
+            .runtimes(&self.root, &app_dir, &info)
+            .await
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::code(CODE_ENGINE_MISSING))?;
+        if self.detect_browser(&runtime, &info, None).await.is_some() {
+            return Ok(info);
         }
 
         let stamp = format!(
@@ -818,8 +844,8 @@ impl EngineManager {
             .map_err(|e| AppError::other(format!("rsshub engine: create browser staging: {e}")))?;
 
         let result = async {
-            run_patchright_install_chromium(&bun_bin, &app_dir, &staging_browser, proxy).await?;
-            if !verify_browser_usable(&bun_bin, &app_dir, &staging_browser).await? {
+            run_patchright_install_chromium(&runtime, &app_dir, &staging_browser, proxy).await?;
+            if !host::managed_browser(&runtime, &app_dir, &staging_browser).await? {
                 return Err(AppError::other(
                     "rsshub engine: patchright install chromium did not produce a usable Chromium binary",
                 ));
@@ -941,7 +967,9 @@ pub fn loopback_client() -> &'static reqwest::Client {
 const ENGINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn is_regular_file(path: &Path) -> bool {
-    path.symlink_metadata().map(|m| m.is_file()).unwrap_or(false)
+    path.symlink_metadata()
+        .map(|m| m.is_file())
+        .unwrap_or(false)
 }
 
 fn is_executable_regular_file(path: &Path) -> bool {
@@ -1088,9 +1116,8 @@ fn swap_browser_dir_and_manifest(
 
     let had_browser = browser_dir.exists();
     if had_browser {
-        std::fs::rename(&browser_dir, &backup_browser).map_err(|e| {
-            AppError::other(format!("rsshub engine: backup existing browser: {e}"))
-        })?;
+        std::fs::rename(&browser_dir, &backup_browser)
+            .map_err(|e| AppError::other(format!("rsshub engine: backup existing browser: {e}")))?;
     }
 
     if let Err(e) = std::fs::rename(staging_browser, &browser_dir)
@@ -1111,47 +1138,24 @@ fn swap_browser_dir_and_manifest(
 }
 
 async fn run_patchright_install_chromium(
-    bun_bin: &Path,
+    runtime: &Tool,
     app_dir: &Path,
     browser_dir: &Path,
     proxy: &EngineProxyMode,
 ) -> AppResult<()> {
-    // `--bun` forces Bun to execute patchright's `#!/usr/bin/env node` CLI
-    // directly without requiring a host `node` installation.
-    let mut cmd = bun_command(bun_bin, Some(app_dir), proxy);
-    cmd.args(["x", "--bun", "patchright", "install", "chromium"])
+    let dir = host::patchright(app_dir)
+        .ok_or_else(|| AppError::other("rsshub engine: missing Patchright CLI"))?;
+    let mut cmd = tool_command(&runtime.path, Some(app_dir), proxy);
+    cmd.arg(dir.join("cli.js"))
+        .args(["install", "chromium"])
         .env("PLAYWRIGHT_BROWSERS_PATH", browser_dir);
 
     log::info!("rsshub engine: installing patchright chromium");
-    let output = run_bun(cmd, "run patchright install", BUN_INSTALL_BUDGET).await?;
+    let output = run_tool(cmd, "run patchright install", INSTALL_BUDGET).await?;
     if !output.status.success() {
         return Err(format_cmd_failure("patchright install chromium", &output));
     }
     Ok(())
-}
-
-/// Probe whether `browser_dir` contains a Chromium executable that `patchright`
-/// inside `app_dir` can actually resolve and find on disk.
-///
-/// A hung probe is an error, not "unusable": mapping it to `false` would send
-/// the caller down the Chromium-refresh path and could delete a working
-/// browser.
-async fn verify_browser_usable(
-    bun_bin: &Path,
-    app_dir: &Path,
-    browser_dir: &Path,
-) -> AppResult<bool> {
-    if !dir_is_non_empty(browser_dir) || !is_regular_file(bun_bin) {
-        return Ok(false);
-    }
-    let mut cmd = bun_command(bun_bin, Some(app_dir), &EngineProxyMode::None);
-    cmd.env("PLAYWRIGHT_BROWSERS_PATH", browser_dir).args([
-        "-e",
-        "import { chromium } from 'patchright'; import { existsSync } from 'node:fs'; const p = chromium.executablePath(); if (!p || !existsSync(p)) process.exit(1);",
-    ]);
-    run_bun(cmd, "probe chromium", BUN_PROBE_BUDGET)
-        .await
-        .map(|o| o.status.success())
 }
 
 fn allowlisted_host_env() -> BTreeMap<String, String> {
@@ -1165,14 +1169,14 @@ fn allowlisted_host_env() -> BTreeMap<String, String> {
         .collect()
 }
 
-fn bun_command(
-    bun_bin: &Path,
+fn tool_command(
+    executable: &Path,
     cwd: Option<&Path>,
     proxy: &EngineProxyMode,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(bun_bin);
+    let mut cmd = tokio::process::Command::new(executable);
     cmd.env_clear().kill_on_drop(true);
-    // Every bun subprocess may talk TLS (registry, Chromium download); trust
+    // Any installer may talk TLS (registry, Chromium download); trust
     // the OS store so enterprise MITM roots work, with verification intact.
     cmd.env("NODE_USE_SYSTEM_CA", "1");
     if let Some(dir) = cwd {
@@ -1220,11 +1224,11 @@ fn bun_command(
 /// Without one, a registry that accepts the connection and then stalls would
 /// keep the settings page's action pending forever. Generous enough for a slow
 /// network; `kill_on_drop` reaps the child when the timeout fires.
-const BUN_INSTALL_BUDGET: Duration = Duration::from_secs(15 * 60);
+const INSTALL_BUDGET: Duration = Duration::from_secs(15 * 60);
 /// Probes (`bun --version`, Chromium resolution) only load local files.
-const BUN_PROBE_BUDGET: Duration = Duration::from_secs(60);
+const PROBE_BUDGET: Duration = Duration::from_secs(60);
 
-async fn run_bun(
+async fn run_tool(
     mut cmd: tokio::process::Command,
     action: &str,
     budget: Duration,
@@ -1526,15 +1530,17 @@ async fn fetch_official_bun_release_digest(
 }
 
 async fn read_bun_version(bun_bin: &Path) -> AppResult<String> {
-    let mut cmd = bun_command(bun_bin, None, &EngineProxyMode::None);
+    let mut cmd = tool_command(bun_bin, None, &EngineProxyMode::None);
     cmd.arg("--version");
-    let output = run_bun(cmd, "run bun --version", BUN_PROBE_BUDGET).await?;
+    let output = run_tool(cmd, "run bun --version", PROBE_BUDGET).await?;
     if !output.status.success() {
         return Err(format_cmd_failure("bun --version", &output));
     }
     let ver = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if ver.is_empty() {
-        return Err(AppError::other("rsshub engine: bun --version returned empty"));
+        return Err(AppError::other(
+            "rsshub engine: bun --version returned empty",
+        ));
     }
     Ok(ver)
 }
@@ -1749,9 +1755,10 @@ fn extract_bun_from_zip(zip_path: &Path, dest_bin: &Path, expected_name: &str) -
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755)).map_err(
-                    |e| AppError::other(format!("rsshub engine: chmod bun binary: {e}")),
-                )?;
+                std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| {
+                        AppError::other(format!("rsshub engine: chmod bun binary: {e}"))
+                    })?;
             }
             if dest_bin.symlink_metadata().is_ok() {
                 let _ = std::fs::remove_file(dest_bin);
@@ -1893,6 +1900,13 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    fn isolated_manager(root: PathBuf) -> EngineManager {
+        EngineManager {
+            host: Host::default(),
+            ..EngineManager::new(root)
+        }
+    }
+
     fn temp_root(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("papr-engine-test-{}-{tag}", std::process::id()));
@@ -1931,6 +1945,7 @@ mod tests {
             version: "2".into(),
             flavor: flavor.into(),
             rsshub_version: rsshub_ver.into(),
+            installer: None,
             bun_version: "1.2.0".into(),
             installed_at: "2026-11-26T00:00:00Z".into(),
         };
@@ -1966,6 +1981,7 @@ mod tests {
             version: "2".into(),
             flavor: "browser".into(),
             rsshub_version: "2026.11.20".into(),
+            installer: None,
             bun_version: "1.3.0".into(),
             installed_at: "2026-11-26T00:00:00Z".into(),
         };
@@ -1989,7 +2005,7 @@ mod tests {
         )
         .unwrap();
 
-        let mgr = EngineManager::new(root.clone());
+        let mgr = isolated_manager(root.clone());
         assert!(!mgr.installed());
         assert!(mgr.info().is_none());
 
@@ -2011,7 +2027,10 @@ mod tests {
     fn extract_bun_from_zip_extracts_only_bun_and_guards_zip_slip() {
         let root = temp_root("zip-extract");
         let zip_path = root.join("bun.zip");
-        let dest_bin = root.join("install").join("bin").join(EngineManager::bun_filename());
+        let dest_bin = root
+            .join("install")
+            .join("bin")
+            .join(EngineManager::bun_filename());
 
         let good_zip = make_zip_bytes(&[
             ("bun-darwin-aarch64/README.md", b"ignored"),
@@ -2026,13 +2045,11 @@ mod tests {
         assert!(!root.join("install").join("bin").join("README.md").exists());
 
         // Zip-slip / path traversal entry must be rejected.
-        let evil_zip = make_zip_bytes(&[(
-            &format!("../../{}", EngineManager::bun_filename()),
-            b"evil",
-        )]);
+        let evil_zip =
+            make_zip_bytes(&[(&format!("../../{}", EngineManager::bun_filename()), b"evil")]);
         std::fs::write(&zip_path, evil_zip).unwrap();
-        let err = extract_bun_from_zip(&zip_path, &dest_bin, EngineManager::bun_filename())
-            .unwrap_err();
+        let err =
+            extract_bun_from_zip(&zip_path, &dest_bin, EngineManager::bun_filename()).unwrap_err();
         assert!(err.to_string().contains("unsafe path"));
 
         std::fs::remove_dir_all(&root).unwrap();
@@ -2045,7 +2062,8 @@ mod tests {
         let install_root = root.join("install");
         std::fs::create_dir_all(install_root.join("bin")).unwrap();
 
-        let fake_bun = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.2.3\"; exit 0; fi\n";
+        let fake_bun =
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.2.3\"; exit 0; fi\n";
         let good_zip_bytes = make_zip_bytes(&[(
             &format!("bun-linux-x64/{}", EngineManager::bun_filename()),
             fake_bun.as_bytes(),
@@ -2141,7 +2159,7 @@ mod tests {
         let server = TinyServer::new(br#"{"name":"rsshub","version":"2.5.0"}"#.to_vec());
         let url = format!("http://127.0.0.1:{}/rsshub/latest", server.port);
         let client = reqwest::Client::new();
-        let mgr = EngineManager::new(install_root.clone());
+        let mgr = isolated_manager(install_root.clone());
 
         // Not installed yet -> updateAvailable = true, currentVersion = None.
         let res = mgr.check_update_from_url(&client, &url).await.unwrap();
@@ -2187,7 +2205,7 @@ mod tests {
         std::fs::create_dir_all(&v1_browser).unwrap();
         std::fs::write(v1_browser.join("chrome"), "v1-browser").unwrap();
 
-        let mgr = EngineManager::new(root.clone());
+        let mgr = isolated_manager(root.clone());
         let client = reqwest::Client::new();
         let err = mgr
             .install_or_update(&client, false, &EngineProxyMode::None, None)
@@ -2220,7 +2238,7 @@ mod tests {
         std::fs::create_dir_all(root.join("browser")).unwrap();
         std::fs::write(root.join("browser").join(".partial"), b"junk").unwrap();
 
-        let mgr = EngineManager::new(root.clone());
+        let mgr = isolated_manager(root.clone());
         let client = reqwest::Client::new();
         let info = mgr
             .install_or_update(&client, false, &EngineProxyMode::None, None)
@@ -2234,8 +2252,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn bun_command_applies_explicit_and_none_proxy_modes() {
-        let out_explicit = bun_command(
+    async fn tool_command_applies_explicit_and_none_proxy_modes() {
+        let out_explicit = tool_command(
             Path::new("/usr/bin/env"),
             None,
             &EngineProxyMode::Explicit("http://127.0.0.1:7890".into()),
@@ -2249,12 +2267,20 @@ mod tests {
         assert!(env_str.contains("ALL_PROXY=http://127.0.0.1:7890"));
         assert!(env_str.contains("NODE_USE_SYSTEM_CA=1"));
 
-        let out_none = bun_command(Path::new("/usr/bin/env"), None, &EngineProxyMode::None)
+        let out_none = tool_command(Path::new("/usr/bin/env"), None, &EngineProxyMode::None)
             .output()
             .await
             .unwrap();
         let none_str = String::from_utf8_lossy(&out_none.stdout);
-        for key in ["HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "http_proxy=", "https_proxy=", "all_proxy=", "PROXY_URI="] {
+        for key in [
+            "HTTP_PROXY=",
+            "HTTPS_PROXY=",
+            "ALL_PROXY=",
+            "http_proxy=",
+            "https_proxy=",
+            "all_proxy=",
+            "PROXY_URI=",
+        ] {
             assert!(!none_str.contains(key), "unexpected {key} in None mode");
         }
     }
@@ -2279,16 +2305,24 @@ mod tests {
 
         let root = temp_root("version-pin");
         make_installed_v2(&root, "standard", "2.4.0", &bun_writing("2.5.0"));
-        let mgr = EngineManager::new(root.clone());
+        let mgr = isolated_manager(root.clone());
         let client = reqwest::Client::new();
 
         // An npm spec (alias / remote source) is rejected before reaching bun.
-        for bad in ["npm:evil@1.0.0", "git+https://evil", "file:/tmp/x", "2.5.0/x"] {
+        for bad in [
+            "npm:evil@1.0.0",
+            "git+https://evil",
+            "file:/tmp/x",
+            "2.5.0/x",
+        ] {
             let err = mgr
                 .install_or_update(&client, false, &EngineProxyMode::None, Some(bad))
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("invalid rsshub version"), "{bad}: {err}");
+            assert!(
+                err.to_string().contains("invalid rsshub version"),
+                "{bad}: {err}"
+            );
         }
 
         // Confirmed 2.6.0 but the registry resolved 2.5.0.
@@ -2315,7 +2349,7 @@ mod tests {
     async fn uninstall_browser_removes_browser_dir_and_resets_flavor() {
         let root = temp_root("uninstall-browser");
         make_installed_v2(&root, "browser", "2.5.0", "#!/bin/sh\n");
-        let mgr = EngineManager::new(root.clone());
+        let mgr = isolated_manager(root.clone());
         assert!(mgr.info().unwrap().is_browser_flavor());
         assert!(root.join("browser").is_dir());
 
@@ -2344,7 +2378,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_fails_coded_when_not_installed() {
         let root = temp_root("notinstalled");
-        let mgr = EngineManager::new(root.join("install"));
+        let mgr = isolated_manager(root.join("install"));
         let err = mgr.ensure(&BTreeMap::new()).await.unwrap_err();
         assert_eq!(err.code_str(), CODE_ENGINE_MISSING);
         std::fs::remove_dir_all(&root).unwrap();
@@ -2390,7 +2424,8 @@ mod tests {
             Some(dir.join("browser").to_str().unwrap())
         );
         assert_eq!(
-            env.get("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD").map(String::as_str),
+            env.get("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD")
+                .map(String::as_str),
             Some("1")
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2438,7 +2473,7 @@ mod tests {
     async fn ensure_reports_start_failure_when_process_dies() {
         let root = temp_root("die");
         make_installed_v2(&root, "standard", "2.0.0", "#!/bin/sh\nexit 1\n");
-        let mgr = EngineManager::new(root.clone());
+        let mgr = isolated_manager(root.clone());
 
         let err = mgr
             .cold_start(&BTreeMap::new(), Duration::from_secs(3))
@@ -2459,7 +2494,7 @@ mod tests {
              \x20 def log_message(self, *a): pass\n\
              http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\"\n";
         make_installed_v2(&root, "standard", "2.0.0", fake_bun);
-        let mgr = EngineManager::new(root.clone());
+        let mgr = isolated_manager(root.clone());
 
         let port = mgr.ensure(&BTreeMap::new()).await.unwrap();
         assert_eq!(mgr.status().await.port, Some(port));
@@ -2485,7 +2520,7 @@ mod tests {
              \x20 def log_message(self, *a): pass\n\
              http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\"\n";
         make_installed_v2(&root, "standard", "2.0.0", fake_bun);
-        let mgr = EngineManager::new(root.clone());
+        let mgr = isolated_manager(root.clone());
 
         let port = mgr.ensure(&BTreeMap::new()).await.unwrap();
         assert!(mgr.status().await.running);
@@ -2537,9 +2572,15 @@ mod tests {
             build_bun_download_sources("bun-darwin-aarch64.zip", true, Some(("bun-v1.4.5", &sha)));
         assert_eq!(cn_verified.len(), 2);
         assert!(cn_verified[0].url.starts_with(BUN_CN_MIRROR_PREFIX));
-        assert_eq!(cn_verified[0].expected_sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            cn_verified[0].expected_sha256.as_deref(),
+            Some(sha.as_str())
+        );
         assert!(cn_verified[1].url.starts_with(BUN_GITHUB_TAG_DOWNLOAD_BASE));
-        assert_eq!(cn_verified[1].expected_sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            cn_verified[1].expected_sha256.as_deref(),
+            Some(sha.as_str())
+        );
 
         // Without an official SHA-256, CN mirror must be skipped.
         let cn_unverified = build_bun_download_sources("bun-darwin-aarch64.zip", true, None);
@@ -2566,27 +2607,25 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             listener.set_nonblocking(true).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                loop {
-                    if rx.try_recv().is_ok() {
-                        return;
+            let handle = std::thread::spawn(move || loop {
+                if rx.try_recv().is_ok() {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut stream, &mut buf);
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                        let _ = std::io::Write::write_all(&mut stream, &body);
                     }
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let mut buf = [0u8; 4096];
-                            let _ = std::io::Read::read(&mut stream, &mut buf);
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
-                            let _ = std::io::Write::write_all(&mut stream, &body);
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => return,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
                     }
+                    Err(_) => return,
                 }
             });
             TinyServer {

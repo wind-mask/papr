@@ -763,7 +763,14 @@ fn normalize_route_path(path: &str) -> String {
 /// process is currently running.
 #[tauri::command]
 pub async fn engine_status(state: State<'_, AppState>) -> AppResult<rsshub::engine::EngineStatus> {
-    Ok(state.engine.status().await)
+    let env = {
+        let conn = state.read().await;
+        db::rsshub_enabled_env(&conn)
+    };
+    Ok(state
+        .engine
+        .status_with_browser(env.get("CHROMIUM_EXECUTABLE_PATH").map(String::as_str))
+        .await)
 }
 
 /// Check npm for a newer `rsshub` package version. Uses the regular settings
@@ -783,9 +790,9 @@ pub async fn engine_check_update(
     state.engine.check_update(&client, use_cn_mirror).await
 }
 
-/// Install or update the local Bun + `rsshub` engine. Uses a dedicated
+/// Install or update the local `rsshub` engine. Uses a dedicated
 /// download client with a generous timeout and passes the user's proxy setting
-/// to both the Rust downloader and the `bun add` subprocess.
+/// to both the Rust downloader and the package manager.
 ///
 /// `target_version` is the version the user confirmed from
 /// `engine_check_update`; omit it for a first install to resolve `latest`.

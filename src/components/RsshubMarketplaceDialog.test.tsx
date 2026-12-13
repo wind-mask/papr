@@ -53,7 +53,7 @@ const SAMPLE_CATALOG: RsshubCatalog = {
           name: "热搜",
           features: {
             requireConfig: false,
-            requirePuppeteer: false,
+            requirePuppeteer: true,
             antiCrawler: false,
             supportBT: false,
             supportPodcast: false,
@@ -77,7 +77,11 @@ const INSTALLED_ROWS: RsshubRouteRow[] = [
 const h = vi.hoisted(() => ({
   rsshubMarketplaceCatalog: vi.fn(async () => SAMPLE_CATALOG),
   rsshubRoutesInstalled: vi.fn(async () => INSTALLED_ROWS),
-  engineStatus: vi.fn(async () => ({ installed: true, info: { flavor: "standard" } })),
+  engineStatus: vi.fn(async () => ({
+    installed: true,
+    info: { flavor: "standard" },
+    browser: null as { path: string } | null,
+  })),
   listFeeds: vi.fn(async () => []),
 }));
 
@@ -187,6 +191,21 @@ describe("RsshubMarketplaceDialog", () => {
     const detail = container.querySelector(".rsshub-detail")!;
     expect(detail.querySelector(".rsshub-ns")?.textContent).toBe("哔哩哔哩");
     expect(detail.querySelector(".rsshub-detail-domain")?.textContent).toBe("bilibili.com");
+  });
+
+  it.each([true, false])("gates browser routes on verified availability (%s)", async (available) => {
+    h.engineStatus.mockResolvedValueOnce({
+      installed: true,
+      info: { flavor: "standard" },
+      browser: available ? { path: "/usr/bin/chromium" } : null,
+    });
+    const { container, findByText } = renderDialog();
+    fireEvent.click(await findByText("热搜"));
+    await waitFor(() => {
+      const buttons = container.querySelectorAll<HTMLButtonElement>(".rsshub-actions button");
+      expect(buttons.length).toBe(3);
+      expect(Array.from(buttons).every((button) => button.disabled === !available)).toBe(true);
+    });
   });
 
   it("resolves human-readable site name and route name in the Installed tab", async () => {

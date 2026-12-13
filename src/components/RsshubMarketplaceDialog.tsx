@@ -33,7 +33,7 @@ interface Props {
   onToast: (msg: string) => void;
   /** Jump to the settings page's engine card — the route detail's
    *  "install the browser engine" action for requirePuppeteer routes when
-   *  the installed engine has no bundled browser. */
+   *  no usable browser was found. */
   onOpenEngineSettings: () => void;
 }
 
@@ -139,17 +139,13 @@ export default function RsshubMarketplaceDialog({
 
 /* ── market tab ─────────────────────────────────────────────── */
 
-/** The installed engine's flavor decides whether requirePuppeteer routes are
- *  installable: the browser flavor (Patchright Chromium installed in Settings)
- *  supports headless browser routes, while the standard one gates them. Shared
- *  by the row badges and the route detail; cached under the same key the
- *  settings dialog uses, so updating the engine in settings updates here. */
-function useEngineFlavor() {
+/** Host and managed browsers unlock the same routes after a successful probe. */
+function useBrowserAvailable() {
   const engine = useQuery({
     queryKey: ["rsshub-engine"],
     queryFn: api.engineStatus,
   });
-  return engine.data?.info?.flavor === "browser";
+  return !!engine.data?.browser;
 }
 
 function MarketTab({
@@ -164,7 +160,7 @@ function MarketTab({
   const [category, setCategory] = useState<string | null>(null);
   const [hideNsfw, setHideNsfw] = useState(true);
   const [selected, setSelected] = useState<RsshubHit | null>(null);
-  const browserEngine = useEngineFlavor();
+  const browserEngine = useBrowserAvailable();
 
   const catalog = useQuery({
     queryKey: ["rsshub-catalog"],
@@ -345,7 +341,7 @@ function MarketTab({
                         <Icon name="info" size={12} color="var(--muted)" />
                       )}
                       {/* Same condition the detail pane gates install on —
-                          with the browser engine these routes are ordinary
+                          with a usable browser these routes are ordinary
                           routes, so no badge. */}
                       {hit.route.features.requirePuppeteer && !browserEngine && (
                         <span className="rsshub-unsupported">
@@ -414,9 +410,6 @@ function RouteDetail({
     subscribeUrl != null &&
     (feeds.data ?? []).some((f) => f.feedUrl === subscribeUrl);
   const envItems = requiredEnv(hit.route.features);
-  // A requirePuppeteer route runs only when the installed engine bundles the
-  // headless Chromium (the browser flavor). With it, the route is an
-  // ordinary route — same install/test/subscribe flow.
   const unsupported = hit.route.features.requirePuppeteer && !browserEngine;
 
   const install = useMutation({
@@ -431,6 +424,7 @@ function RouteDetail({
     },
     onSuccess: (feed, alsoSubscribe) => {
       qc.invalidateQueries({ queryKey: ["rsshub-routes"] });
+      qc.invalidateQueries({ queryKey: ["rsshub-engine"] });
       if (alsoSubscribe && feed) {
         actions.refreshAfterBulk();
         onToast(t("settings.rsshub.subscribedToast", { title: feed.title }));
@@ -650,14 +644,17 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
   const toggle = useMutation({
     mutationFn: (r: RsshubRouteRow) =>
       api.rsshubRouteSetEnabled(r.routePath, !r.enabled),
-    onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ["rsshub-routes"] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["rsshub-routes"] });
+      qc.invalidateQueries({ queryKey: ["rsshub-engine"] });
+    },
     onError: (e) => onToast(errorText(e)),
   });
   const remove = useMutation({
     mutationFn: (r: RsshubRouteRow) => api.rsshubRouteUninstall(r.routePath),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["rsshub-routes"] });
+      qc.invalidateQueries({ queryKey: ["rsshub-engine"] });
       onToast(t("settings.rsshub.uninstalledToast"));
     },
     onError: (e) => onToast(errorText(e)),
@@ -808,6 +805,7 @@ function EnvEditorModal({
       .rsshubRouteSetEnv(route.routePath, env)
       .then(() => {
         qc.invalidateQueries({ queryKey: ["rsshub-routes"] });
+        qc.invalidateQueries({ queryKey: ["rsshub-engine"] });
         onToast(t("settings.rsshub.envSaved"));
         onClose();
       })

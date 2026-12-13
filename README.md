@@ -136,8 +136,8 @@
 
 ### 🌐 10. 本地 RSSHub 引擎与路由市场([#6](https://github.com/AmintaCCCP/papr/pull/6)、[#7](https://github.com/AmintaCCCP/papr/pull/7)、[#8](https://github.com/AmintaCCCP/papr/pull/8)、[#19](https://github.com/AmintaCCCP/papr/pull/19))
 
-- 本地引擎改用 Bun + npm 实时安装 `rsshub@latest`,一键更新,摆脱公共实例限流与过期的预构建引擎。
-- **standard / browser** 双模式:browser 模式内置无头 Chromium,反爬路由无需本机安装 Chrome 即可运行。
+- 本地引擎优先复用满足 RSSHub 版本要求的 Node.js 或系统 Bun，缺少兼容运行时时才安装独立 Bun。通过 pnpm、npm 或 Bun 将 RSSHub 依赖隔离在应用目录中。
+- 需要浏览器的路由优先使用 `CHROMIUM_EXECUTABLE_PATH` 指定的可执行文件、系统 Chromium / Chrome 或兼容的 Patchright 缓存。未通过启动验证时，可在设置中安装独立 Chromium。卸载只删除 Papr 管理的文件。
 - 离线路由市场收录 **4000+ 路由**:搜索、分类筛选、参数表单预填、一键测试 / 安装 / 订阅。
 - 内置 npm 中国镜像,国内环境安装不再卡壳。
 

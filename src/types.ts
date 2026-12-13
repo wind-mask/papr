@@ -69,7 +69,14 @@ export interface RsshubRouteRow {
   installedAt: string;
 }
 /** What engine_status reports (mirrors rsshub::engine::EngineStatus). */
+export interface RsshubEngineTool {
+  name: string;
+  version: string;
+  path: string;
+  bundled: boolean;
+}
 export interface RsshubEngineInfo {
+  installer?: RsshubEngineTool | null;
   version: string;
   /** "standard" or "browser" (with patchright Chromium installed). */
   flavor: string;
@@ -82,6 +89,8 @@ export interface RsshubEngineStatus {
   running: boolean;
   port: number | null;
   info: RsshubEngineInfo | null;
+  runtime: RsshubEngineTool | null;
+  browser: RsshubEngineTool | null;
 }
 export interface RsshubEngineUpdateInfo {
   currentVersion: string | null;

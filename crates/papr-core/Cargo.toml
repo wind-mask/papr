@@ -39,6 +39,7 @@ async-trait.workspace = true
 # Rule conditions: the `regex` operator compiles user patterns (memoised in
 # `models::RuleCondition::compile`, shared with the SQL `regexp()` function).
 regex = "1"
+semver = "1"
 
 # AI dedup synthesis: deterministic Markdown -> HTML conversion before sanitization.
 # IMPORTANT: `features = ["html"]` is REQUIRED when `default-features = false` so

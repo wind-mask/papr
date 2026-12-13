@@ -1242,7 +1242,11 @@ function RsshubEngineGroup() {
 
   const info = status.data?.info ?? null;
   const installed = status.data?.installed ?? false;
-  const hasBrowser = info?.flavor === "browser";
+  const managedBrowser = info?.flavor === "browser";
+  const runtime = status.data?.runtime;
+  const browser = status.data?.browser;
+  const source = (bundled: boolean) =>
+    t(bundled ? "settings.rsshub.managedTool" : "settings.rsshub.systemTool");
   const busy = busyAction !== null;
   const updateInfo =
     updateResult?.mirror === cnMirror ? updateResult.info : null;
@@ -1323,9 +1327,7 @@ function RsshubEngineGroup() {
         ? "settings.rsshub.engineRunning"
         : "settings.rsshub.engineIdle",
     );
-    return hasBrowser
-      ? `${state} · ${t("settings.rsshub.engineFlavorBrowser")}`
-      : state;
+    return runtime ? `${state} · ${source(runtime.bundled)} · ${runtime.path}` : state;
   })();
 
   return (
@@ -1337,7 +1339,7 @@ function RsshubEngineGroup() {
           installed
             ? t("settings.rsshub.engineVersion", {
                 rsshub: info?.rsshubVersion ?? "",
-                bun: info?.bunVersion ?? "",
+                runtime: runtime ? `${runtime.name} ${runtime.version}` : "",
               })
             : t("settings.rsshub.engineNotInstalled")
         }
@@ -1415,6 +1417,14 @@ function RsshubEngineGroup() {
           )}
         </div>
       </Row>
+      {installed && info?.installer && (
+        <Row
+          label={t("settings.rsshub.installerLabel")}
+          desc={`${info.installer.name} ${info.installer.version} · ${source(info.installer.bundled)} · ${info.installer.path}`}
+        >
+          {null}
+        </Row>
+      )}
       <Row
         label={t("settings.rsshub.cnMirrorLabel")}
         desc={t("settings.rsshub.cnMirrorDesc")}
@@ -1431,14 +1441,12 @@ function RsshubEngineGroup() {
           desc={
             busyAction === "browserInstall"
               ? t("settings.rsshub.browserInstallingHint")
-              : t(
-                  hasBrowser
-                    ? "settings.rsshub.browserInstalledDesc"
-                    : "settings.rsshub.browserMissingDesc",
-                )
+              : browser
+                ? `${source(browser.bundled)} · ${browser.version} · ${browser.path}`
+                : t("settings.rsshub.browserMissingDesc")
           }
         >
-          {hasBrowser ? (
+          {managedBrowser ? (
             <button
               className="s-btn"
               disabled={busy}
@@ -1450,7 +1458,7 @@ function RsshubEngineGroup() {
                   : "settings.rsshub.browserRemove",
               )}
             </button>
-          ) : (
+          ) : browser ? null : (
             <button
               className="s-btn"
               disabled={busy}
