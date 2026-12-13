@@ -26,6 +26,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 # `unstable` unlocks the child-webview API (Window::add_child) used by the
 # in-app original-page view (issue #49) — sites that refuse iframes
 # (X-Frame-Options) still render in a native child webview. API may change

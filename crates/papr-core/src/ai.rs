@@ -2593,6 +2593,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn triage_sends_labeled_images_only_when_provided_and_uses_slot_limits() {
+        let (base, log, server) = serve_sequence(vec![
+            ("200 OK", "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"),
+            ("200 OK", "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"),
+            ("200 OK", "data: {\"type\":\"message_stop\"}\n\n"),
+        ]);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let batch = [crate::models::TriageArticleInput {
+            folder_id: None,
+            id: 23, feed_title: "Sample".into(), title: "Test".into(), snippet: "Body".into(),
+        }];
+        let images = [super::ArticleImage { id: 23, jpeg_base64: "aaaa".repeat(8192) }];
+        for (index, provider) in ["deepseek", "openai", "anthropic"].iter().enumerate() {
+            let mut cfg = super::AiConfig::new(Some(provider.to_string()), None, None, Some(base.clone())).unwrap();
+            cfg.limits.context_tokens = 6000;
+            cfg.limits.max_output_tokens = 4096;
+            let turn = crate::triage::request_triage(
+                &client, &cfg, &batch, crate::triage::preferences::DEFAULT_PROMPT, if index == 0 { &[] } else { &images }, None,
+            ).await.unwrap();
+            assert_eq!(turn.truncated, index == 0);
+            assert_eq!(turn.completed, index != 0);
+            if index != 0 {
+                assert!(turn.usage.input_tokens >= super::IMAGE_TOKENS);
+            }
+        }
+        server.join().unwrap();
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (index, request) in requests.iter().enumerate() {
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["max_tokens"], 4096);
+            let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+            if index == 0 {
+                assert!(content.is_string());
+            } else {
+                assert_eq!(content[1]["text"], "Article id 23");
+                if index == 1 {
+                    assert!(content[2]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+                } else {
+                    assert_eq!(content[2]["source"]["type"], "base64");
+                    assert_eq!(content[2]["source"]["data"], images[0].jpeg_base64);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn output_limits_reach_both_apis_and_truncation_survives_the_stream() {
         let (base, log, server) = serve_sequence(vec![
             ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"),

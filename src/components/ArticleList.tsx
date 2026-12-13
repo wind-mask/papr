@@ -20,7 +20,7 @@ import {
 } from "../lib/currentList";
 import { relTime } from "../lib/feedMeta";
 import { isMac, modCombo } from "../lib/platform";
-import { reportError, toast, useToasts } from "../toast";
+import { reportError, toast } from "../toast";
 import { clampToViewport } from "../lib/viewport";
 import { isComposingKey } from "../lib/ime";
 import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
@@ -30,6 +30,10 @@ import TopicEditorDialog from "./TopicEditorDialog";
 import TopicHealthDialog from "./TopicHealthDialog";
 import Icon from "./Icon";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
+import { emptyTriageMessage } from "../lib/triageMessage";
+import { TriageStats } from "./TriageStats";
+import { useTriageRun } from "../hooks/useTriageRun";
+import ConfirmDialog from "./ConfirmDialog";
 import TriageBadge from "./TriageBadge";
 import TriageDrawer from "./TriageDrawer";
 import { listen } from "@tauri-apps/api/event";
@@ -46,7 +50,15 @@ interface Hover {
   left: number;
 }
 
+// Keep the queue and pause controls alive across visits to the briefing view,
+// while unmounting the list itself and its keyboard shortcuts.
 export default function ArticleList({ onToast }: Props) {
+  const triageRun = useTriageRun(onToast);
+  const briefingOpen = useUi((s) => s.briefingOpen);
+  return briefingOpen ? null : <ArticleListContent onToast={onToast} triageRun={triageRun} />;
+}
+
+function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnType<typeof useTriageRun> }) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions(toast.error);
@@ -192,76 +204,19 @@ export default function ArticleList({ onToast }: Props) {
     queryFn: () => api.triageGetCounts(query, unreadOnly),
     enabled: !triageProtected,
   });
-  const [triageRun, setTriageRun] = useState<{
-    running: boolean;
-    done: number;
-    total: number;
-    runId: string | null;
-  }>({ running: false, done: 0, total: 0, runId: null });
-  // A dismissible inline notice under the pills: partial parse failures (with a
-  // retry) or a hard budget stop. Closed automatically on the next run.
-  const [triageNotice, setTriageNotice] = useState<"partial" | "budget" | null>(null);
-
-  const startTriage = (includeFailed = false) => {
-    if (triageRun.running) {
-      if (triageRun.runId) void api.triageCancelRun(triageRun.runId);
-      return;
+  const [triageMenu, setTriageMenu] = useState<{ x: number; y: number } | null>(null);
+  const [bulkTriage, setBulkTriage] = useState<{ unreadOnly: boolean; count: number } | null>(null);
+  const startTriage = () => triageRun.start({ query, unreadOnly, mode: "batch" });
+  const confirmBulk = async (onlyUnread: boolean) => {
+    try {
+      const query = { kind: "all" } as const;
+      const counts = await api.triageGetCounts(query, onlyUnread);
+      const count = counts.untriaged + counts.failed;
+      if (count) setBulkTriage({ unreadOnly: onlyUnread, count });
+      else onToast(emptyTriageMessage(t, counts, { query, unreadOnly: onlyUnread, mode: "all" }));
+    } catch (err) {
+      reportError(err);
     }
-    const runId =
-      typeof crypto !== "undefined" && "randomUUID" in crypto
-        ? crypto.randomUUID()
-        : `triage-${Date.now()}`;
-    setTriageNotice(null);
-    setTriageRun({ running: true, done: 0, total: 0, runId });
-    void api
-      .triageRunBatch(runId, query, unreadOnly, includeFailed, 48, (e) => {
-        if (e.type === "started") {
-          setTriageRun((s) => ({ ...s, total: e.data.total }));
-        } else if (e.type === "batchDone") {
-          setTriageRun((s) => ({ ...s, done: e.data.done, total: e.data.total }));
-          void qc.invalidateQueries({ queryKey: ["triage-counts"] });
-          void qc.invalidateQueries({ queryKey: ["articles"] });
-          // A triage run re-tags articles, so a lane's members and stats move.
-          void qc.invalidateQueries({ queryKey: ["topic-articles"] });
-          void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
-        } else if (e.type === "budgetPaused") {
-          setTriageNotice("budget");
-        } else if (e.type === "done") {
-          setTriageRun((s) => ({ running: false, done: e.data.done, total: s.total, runId: null }));
-          void qc.invalidateQueries({ queryKey: ["triage-counts"] });
-          void qc.invalidateQueries({ queryKey: ["articles"] });
-          void qc.invalidateQueries({ queryKey: ["triage-low"] });
-          void qc.invalidateQueries({ queryKey: ["topic-articles"] });
-          void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
-          if (e.data.cancelled) {
-            onToast(t("triage.cancelledToast"));
-          } else if (e.data.done === 0) {
-            onToast(t("triage.nothingToTriage"));
-          } else {
-            onToast(t("triage.doneToast", { count: e.data.done, high: e.data.high }));
-            if (e.data.failed > 0) setTriageNotice("partial");
-          }
-        }
-      })
-      .catch((err) => {
-        setTriageRun({ running: false, done: 0, total: 0, runId: null });
-        if ((err as { code?: string })?.code === "noAiKey") {
-          useToasts.getState().push({
-            text: t("triage.noAiConfigured"),
-            tone: "default",
-            duration: 8000,
-            action: {
-              label: t("triage.openAiSettings"),
-              run: () =>
-                window.dispatchEvent(
-                  new CustomEvent("papr:open-settings", { detail: "ai" }),
-                ),
-            },
-          });
-        } else {
-          reportError(err);
-        }
-      });
   };
 
   useEffect(() => {
@@ -399,6 +354,7 @@ export default function ArticleList({ onToast }: Props) {
     qc,
     t,
     triageRun.running,
+    unreadOnly,
     query,
     topicViewMode,
     setTopicViewMode,
@@ -1005,7 +961,7 @@ export default function ArticleList({ onToast }: Props) {
               changing nothing on screen. Rendered only once a triage run has
               produced something to filter, so a fresh library has no placeholder. */}
           {!triageProtected && !timelineMode && !topicDetailMode && triageCounts.data &&
-            (triageCounts.data.pick > 0 ||
+            (triageCounts.data.allVisible > triageCounts.data.untriaged ||
               triageCounts.data.lowReview > 0 ||
               triageFilter !== "all") && (
               <select
@@ -1133,19 +1089,34 @@ export default function ArticleList({ onToast }: Props) {
                 </>
               )}
               {!triageProtected && (
-                <button
-                  type="button"
-                  className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
-                  onClick={() => startTriage()}
-                  title={
-                    triageRun.running
-                      ? t("triage.running", { done: triageRun.done, total: triageRun.total })
-                      : t("triage.runBtn")
-                  }
-                  aria-label={t("triage.runBtn")}
-                >
-                  <Icon name="sparkle" size={12} />
-                </button>
+                <div className="triage-controls">
+                  <button
+                    type="button"
+                    className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
+                    onClick={startTriage}
+                    disabled={triageRun.mode === "all"}
+                    title={t(triageRun.running ? "triage.queueNext" : "triage.runBtn")}
+                    aria-label={t(triageRun.running ? "triage.queueNext" : "triage.runBtn")}
+                  >
+                    <Icon name="sparkle" size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="list-meta-btn"
+                    aria-haspopup="menu"
+                    aria-expanded={!!triageMenu}
+                    aria-label={t("triage.options")}
+                    title={t("triage.options")}
+                    disabled={triageRun.running}
+                    onClick={(event) => {
+                      const { left, bottom } = event.currentTarget.getBoundingClientRect();
+                      void triageCounts.refetch();
+                      setTriageMenu({ x: left, y: bottom + 4 });
+                    }}
+                  >
+                    <Icon name="chevron-down" size={11} />
+                  </button>
+                </div>
               )}
               <button
                 type="button"
@@ -1160,38 +1131,59 @@ export default function ArticleList({ onToast }: Props) {
           )}
         </div>
 
+        {triageMenu && (
+          <ContextMenu
+            {...triageMenu}
+            header={<TriageStats counts={triageCounts.data} error={triageCounts.isError} />}
+            onClose={() => setTriageMenu(null)}
+            items={[
+              { label: t("triage.runCurrent"), onClick: startTriage },
+              { label: t("triage.runUnread"), onClick: () => void confirmBulk(true) },
+              { label: t("triage.runAll"), onClick: () => void confirmBulk(false) },
+              { separator: true },
+              { label: t("triage.retryFailed"), onClick: () => triageRun.start({ query, unreadOnly, mode: "retry" }) },
+            ]}
+          />
+        )}
+        {bulkTriage && (
+          <ConfirmDialog
+            title={t(bulkTriage.unreadOnly ? "triage.runUnread" : "triage.runAll")}
+            message={t("triage.confirmBulk", { count: bulkTriage.count })}
+            confirmLabel={t("triage.runBtn")}
+            danger={false}
+            onClose={() => setBulkTriage(null)}
+            onConfirm={() => triageRun.start({
+              query: { kind: "all" }, unreadOnly: bulkTriage.unreadOnly, mode: "all", limit: bulkTriage.count,
+            })}
+          />
+        )}
         {triageRun.running && (
           <div className="triage-progress-bar" role="status">
             <span>
-              {t("triage.running", { done: triageRun.done, total: triageRun.total })}
+              {t("triage.running", { done: triageRun.progress?.done ?? 0, total: triageRun.progress?.total ?? 0 })}
+              {triageRun.progress && t("triage.remaining", { count: triageRun.progress.total - triageRun.progress.done })}
+              {triageRun.queued > 0 && t("triage.queued", { count: triageRun.queued })}
             </span>
-            <button type="button" onClick={() => startTriage()}>
-              {t("triage.cancel")}
-            </button>
+            <button type="button" onClick={triageRun.pause}>{t("triage.pause")}</button>
           </div>
         )}
-
-        {triageNotice && (
-          <div
-            className={`triage-notice ${triageNotice === "budget" ? "is-budget" : "is-warn"}`}
-            role="status"
-          >
+        {!triageRun.running && triageRun.notice && (
+          <div className="triage-notice is-warn" role="status">
             <span>
-              {triageNotice === "budget"
-                ? t("triage.budgetPaused")
-                : t("triage.partialFailed", { count: triageCounts.data?.failed ?? 0 })}
+              {triageRun.notice === "budget" && t("triage.budgetPaused")}
+              {triageRun.notice === "fallback" && t("triage.textFallback")}
+              {triageRun.notice === "paused" && t("triage.cancelledToast")}
+              {triageRun.notice === "partial" && t("triage.partialFailed", { count: triageRun.retry?.count ?? 0 })}
             </span>
-            {triageNotice === "partial" && (
-              <button type="button" onClick={() => startTriage(true)}>
+            {triageRun.notice === "partial" && triageRun.retry && (
+              <button type="button" onClick={() => triageRun.start(triageRun.retry!.job)}>
                 {t("triage.retryFailed")}
               </button>
             )}
-            <button
-              type="button"
-              className="triage-notice-close"
-              aria-label={t("common.close")}
-              onClick={() => setTriageNotice(null)}
-            >
+            {(triageRun.notice === "paused" || triageRun.notice === "budget") && (
+              <button type="button" onClick={triageRun.resume}>{t("triage.resume")}</button>
+            )}
+            <button type="button" className="triage-notice-close" aria-label={t("common.close")} onClick={triageRun.dismiss}>
               ×
             </button>
           </div>

@@ -5207,18 +5207,22 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .triage-filter-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
+.triage-controls { display: inline-flex; align-items: center; }
+.list-toolbar-actions .triage-controls button:last-child { width: 16px; }
+.triage-controls button:disabled { opacity: 0.5; cursor: default; }
 .triage-progress-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  height: 28px;
-  padding: 0 14px;
+  min-height: 28px;
+  padding: 4px 14px;
   font: 11px var(--mono);
   color: var(--muted);
   border-bottom: 1px solid var(--hair);
 }
 .triage-progress-bar button {
+  flex: none;
   border: 0;
   background: transparent;
   color: var(--accent-ink);

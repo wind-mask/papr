@@ -48,7 +48,8 @@ import type {
   TriageFilter,
   InterestSignal,
   TagSuggestion,
-  TriageProgressEvent,
+  TriageRequest,
+  TriageProgress,
   Topic,
   TopicHealthReport,
   TopicInput,
@@ -166,22 +167,12 @@ export const listArticles = (
 // ── AI triage (PR-03) ──
 export function triageRunBatch(
   runId: string,
-  query: ArticleQuery,
-  unreadOnly: boolean,
-  includeFailed: boolean,
-  limit: number,
-  onEvent: (e: TriageProgressEvent) => void,
-): Promise<void> {
-  const channel = new Channel<TriageProgressEvent>();
-  channel.onmessage = onEvent;
-  return invoke<void>("triage_run_batch", {
-    runId,
-    query,
-    unreadOnly,
-    includeFailed,
-    limit,
-    onEvent: channel,
-  });
+  request: TriageRequest,
+  onProgress: (progress: TriageProgress) => void,
+): Promise<TriageProgress> {
+  const channel = new Channel<TriageProgress>();
+  channel.onmessage = onProgress;
+  return invoke<TriageProgress>("triage_run_batch", { runId, ...request, onEvent: channel });
 }
 
 export const triageCancelRun = (runId: string) =>

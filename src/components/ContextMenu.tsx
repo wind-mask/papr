@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon, { type IconName } from "./Icon";
 import { clampToViewport } from "../lib/viewport";
 import { useDismiss } from "../hooks/useDismiss";
@@ -25,6 +25,7 @@ interface Props {
   x: number;
   y: number;
   items: MenuEntry[];
+  header?: ReactNode;
   onClose: () => void;
   preserveSelection?: boolean;
 }
@@ -39,6 +40,7 @@ export default function ContextMenu({
   x,
   y,
   items,
+  header,
   onClose,
   preserveSelection,
 }: Props) {
@@ -54,7 +56,7 @@ export default function ContextMenu({
     // shared clamp pulls it back from the right/bottom edges and floors it at
     // the 8px margin, so a menu taller/wider than the window stays reachable.
     setPos(clampToViewport({ x, y, width: r.width, height: r.height, margin: 8 }));
-  }, [x, y]);
+  }, [x, y, header]);
 
   useDismiss(ref, onClose);
 
@@ -82,6 +84,7 @@ export default function ContextMenu({
       onClick={(e) => e.stopPropagation()}
       onKeyDown={onKeyDown}
     >
+      {header}
       {items.map((it, i) =>
         "separator" in it ? (
           <div key={i} className="ctx-sep" role="separator" />

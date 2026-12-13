@@ -1981,6 +1981,11 @@ pub async fn set_setting(
             | crate::embeddings::SETTING_OLLAMA_URL
             | crate::embeddings::SETTING_SCOPE_DAYS
     );
+    if key == triage::SETTING_RUN_LIMIT
+        && !value.parse::<i64>().is_ok_and(|n| (1..=triage::MAX_TRIAGE_LIMIT).contains(&n))
+    {
+        return Err(AppError::code("triageInvalidLimit"));
+    }
     if key == "triage_high_threshold" || key == "triage_low_threshold" {
         // Write and re-score in one transaction: if the recompute fails, the
         // setting must roll back too, or later batches would read a new
@@ -6472,11 +6477,6 @@ pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> AppResult<
 
 // ─────────────────────────── AI triage (PR-03) ───────────────────────────
 
-/// Run ids the user cancelled. A Tauri `Channel` is one-way, so cancellation
-/// is a shared flag the batch loop checks between slices.
-static TRIAGE_CANCELLED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
-
 /// Process-wide single-flight gate: two triage loops would double-spend the
 /// model budget and interleave writes for the same articles.
 static TRIAGE_RUNNING: std::sync::atomic::AtomicBool =
@@ -6502,203 +6502,175 @@ fn acquire_triage_run() -> Option<TriageRunGuard> {
         .map(|_| TriageRunGuard)
 }
 
-fn triage_is_cancelled(run_id: &str) -> bool {
-    TRIAGE_CANCELLED
-        .lock()
-        .map(|s| s.contains(run_id))
-        .unwrap_or(false)
-}
-
-/// Cancel an in-flight triage run. Completed batches stay persisted.
+/// Wake the stream and stop before the next request. Committed work stays saved.
 #[tauri::command]
-pub async fn triage_cancel_run(
-    state: State<'_, AppState>,
-    run_id: String,
-) -> AppResult<()> {
-    if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
-        set.insert(run_id.clone());
-    }
-    // Wake the model stream too, so a long batch stops promptly.
+pub async fn triage_cancel_run(state: State<'_, AppState>, run_id: String) -> AppResult<()> {
     state.cancel_ai_run(&run_id);
     Ok(())
 }
 
-/// Run triage over the pending articles of one view, in batches of 12. Each
-/// batch is gated by the PR-01 budget router and its usage recorded; a hard
-/// budget block stops the run with `BudgetPaused` instead of failing. Low
-/// scores are persisted; `articles.is_read` is never touched.
-fn triage_emit(ch: &Option<Channel<TriageProgressEvent>>, event: TriageProgressEvent) {
-    if let Some(channel) = ch {
-        let _ = channel.send(event);
-    }
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TriageMode {
+    Batch,
+    Retry,
+    All,
+    #[serde(skip)]
+    Refresh,
 }
 
-/// The triage loop shared by the Tauri command and the post-refresh task.
-/// `on_event` is `None` for the silent background run.
+/// Shared by the manual command and the post-refresh task. Only an explicit
+/// library run can exceed the configured click limit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_triage_batch_inner(
     app: &AppHandle,
     state: &AppState,
-    run_id: String,
     query: ArticleQuery,
     unread_only: bool,
-    include_failed: bool,
-    limit: i64,
-    bypass_budget_once: bool,
-    on_event: Option<Channel<TriageProgressEvent>>,
+    mode: TriageMode,
+    limit: Option<i64>,
+    on_event: Option<Channel<TriageProgress>>,
     cancel: Option<Arc<ai::CancelSignal>>,
-) -> AppResult<()> {
-    let limit = limit.clamp(1, triage::MAX_TRIAGE_LIMIT);
+) -> AppResult<TriageProgress> {
     let _run_guard = acquire_triage_run().ok_or_else(|| AppError::code("triageAlreadyRunning"))?;
-    if matches!(
-        query,
-        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
-    ) {
+    if matches!(query, ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup) {
         return Err(AppError::code("triageUnsupportedScope"));
     }
-    if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
-        set.remove(&run_id);
-    }
-    let items = {
+    let unread_only = unread_only || matches!(query, ArticleQuery::Unread);
+    let mut queue = {
         let conn = state.read().await;
-        db::pending_triage_articles(&conn, &query, unread_only, include_failed, limit)?
+        let per_click = triage::run_limit(&conn);
+        let cap = limit.unwrap_or(per_click).clamp(1, per_click);
+        let select = |candidates, limit| {
+            db::pending_triage_ids(&conn, &query, unread_only, candidates, limit)
+                .map(|ids| triage::TriageQueue::new(ids, unread_only))
+        };
+        match mode {
+            TriageMode::All => select(db::TriageCandidates::Both, limit)?,
+            TriageMode::Retry => select(db::TriageCandidates::Failed, Some(cap))?,
+            TriageMode::Batch => select(db::TriageCandidates::Pending, Some(cap))?,
+            TriageMode::Refresh => select(
+                db::TriageCandidates::Pending,
+                Some(per_click.min(triage::REFRESH_TRIAGE_LIMIT)),
+            )?,
+        }
     };
-    let total = items.len();
-    triage_emit(
-        &on_event,
-        TriageProgressEvent::Started {
-            run_id: run_id.clone(),
-            total,
-        },
-    );
-    if total == 0 {
-        triage_emit(
-            &on_event,
-            TriageProgressEvent::Done {
-                run_id,
-                done: 0,
-                high: 0,
-                low: 0,
-                failed: 0,
-                cancelled: false,
-            },
-        );
-        return Ok(());
-    }
-
+    let emit = |p: &TriageProgress| {
+        if let Some(channel) = &on_event {
+            let _ = channel.send(p.clone());
+        }
+    };
+    let mut progress = TriageProgress { total: queue.remaining(), ..Default::default() };
+    emit(&progress);
     let http = state.http();
-    let (mut done, mut high, mut low, mut failed) = (0usize, 0usize, 0usize, 0usize);
-    let mut cancelled = false;
-
-    for batch in items.chunks(triage::TRIAGE_BATCH_SIZE) {
-        if triage_is_cancelled(&run_id) {
-            cancelled = true;
+    let cancelled = || cancel.as_deref().is_some_and(ai::CancelSignal::is_cancelled);
+    while queue.remaining() > 0 {
+        if cancelled() {
+            progress.cancelled = true;
             break;
         }
-        let resolved = {
+        let (batch, resolved) = {
             let conn = state.read().await;
-            match resolve_for_ui(app, &conn, AiTaskKind::Triage, bypass_budget_once) {
-                Ok(r) => r,
+            let batch = queue.next_batch(&conn)?;
+            progress.total = progress.done + batch.len() + queue.remaining();
+            if batch.is_empty() {
+                break;
+            }
+            // Re-check the monthly budget even before a retry after truncation.
+            match resolve_for_ui(app, &conn, AiTaskKind::Triage, false) {
+                Ok(r) => (batch, r),
                 Err(e) if e.code_str() == "aiBudgetExceeded" => {
-                    triage_emit(
-                        &on_event,
-                        TriageProgressEvent::BudgetPaused {
-                            run_id: run_id.clone(),
-                            done,
-                            remaining: total - done,
-                        },
-                    );
-                    // Fall through to the shared tail: it emits Done and the
-                    // `triage-updated` refresh for the batches already applied.
+                    progress.budget_paused = true;
                     break;
                 }
                 Err(e) => return Err(e),
             }
         };
-        let (system, user) = triage::build_triage_messages(batch);
-        let stamp = UsageStamp::new(&resolved);
-        let model = resolved.cfg.model().to_string();
-        let outcome = ai::complete_chat_cancellable(
-            &http,
-            &resolved.cfg,
-            &system,
-            &user,
-            resolved.cfg.limits.max_output_tokens,
-            cancel.as_deref(),
-        )
-        .await;
-        let parsed = match outcome {
-            Ok(o) => {
-                stamp.record(&*state.db.lock().await, o.usage, if o.completed { "ok" } else { "error" });
-                // A half-streamed reply is not a result: stop the run and keep
-                // this slice pending rather than marking it `failed`.
-                if !o.completed {
-                    cancelled = true;
+        let sources = if progress.text_fallback {
+            Vec::new()
+        } else {
+            let conn = state.read().await;
+            crate::triage_images::sources(&conn, &resolved.cfg, &batch)
+        };
+        let images = if let Some(sig) = cancel.as_deref() {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => {
+                    progress.cancelled = true;
                     break;
                 }
-                let expected: HashSet<i64> = batch.iter().map(|a| a.id).collect();
-                triage::parse_triage_llm_json(&o.text, &expected)
+                images = crate::triage_images::load(sources) => images,
+            }
+        } else {
+            crate::triage_images::load(sources).await
+        };
+        let stamp = UsageStamp::new(&resolved);
+        let outcome = triage::request_triage(
+            &http, &resolved.cfg, &batch, &queue.prompt, &images, cancel.as_deref(),
+        ).await;
+        let parsed = match outcome {
+            Ok(o) => {
+                let status = usage_status(o.completed, cancelled());
+                stamp.record(&*state.db.lock().await, o.usage, status);
+                if !o.completed && cancelled() {
+                    progress.cancelled = true;
+                    break;
+                }
+                if o.truncated {
+                    if queue.split_retry(&batch) {
+                        continue;
+                    }
+                    // One article still exceeds the model limit. Leave it for
+                    // explicit retry without blocking the rest of the queue.
+                    HashMap::new()
+                } else if !o.completed {
+                    return Err(AppError::code("triageInterrupted"));
+                } else {
+                    let expected = batch.iter().map(|a| a.id).collect();
+                    triage::parse_triage_llm_json(&o.text, &expected)
+                }
             }
             Err(e) => {
-                log::debug!("triage batch failed: {e}");
                 stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
-                HashMap::new()
+                if cancelled() {
+                    progress.cancelled = true;
+                    break;
+                }
+                if !images.is_empty() && (crate::triage_images::rejected(&e)
+                    || (batch.len() == 1 && e.code_str() == "aiContextExceeded"))
+                {
+                    progress.text_fallback = true;
+                    queue.requeue(&batch);
+                    continue;
+                }
+                if e.code_str() == "aiContextExceeded" && queue.split_retry(&batch) {
+                    continue;
+                }
+                // Do not turn a provider outage into thousands of failed calls.
+                return Err(e);
             }
         };
         let stats = {
             let conn = state.db.lock().await;
-            // Read the thresholds at apply time: the user may have moved them
-            // in Settings while this batch was in flight.
             let (high_th, low_th) = triage::triage_thresholds(&conn);
-            triage::apply_triage_results(&conn, batch, &parsed, &model, high_th, low_th)?
+            triage::apply_triage_results(
+                &conn, &batch, &parsed, resolved.cfg.model(), high_th, low_th,
+            )?
         };
-        done += batch.len();
-        high += stats.high;
-        low += stats.low;
-        failed += stats.failed;
-        triage_emit(
-            &on_event,
-            TriageProgressEvent::BatchDone {
-                run_id: run_id.clone(),
-                done,
-                total,
-                high,
-                low,
-                failed,
-            },
-        );
+        progress.images_sent += images.len();
+        progress.done += batch.len();
+        progress.high += stats.high;
+        progress.low += stats.low;
+        progress.failed += stats.failed;
+        emit(&progress);
     }
-
-    triage_emit(
-        &on_event,
-        TriageProgressEvent::Done {
-            run_id: run_id.clone(),
-            done,
-            high,
-            low,
-            failed,
-            cancelled,
-        },
-    );
-    if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
-        set.remove(&run_id);
+    if progress.done > 0 {
+        let trigger = if matches!(mode, TriageMode::Refresh) { "background" } else { "manual" };
+        let _ = app.emit("triage-updated", trigger);
     }
-    // Tell the frontend whether this run was user-initiated (has a progress
-    // channel) or the silent post-refresh run. A background finish must not
-    // refetch the visible list under a user who is mid-read.
-    let trigger = if on_event.is_some() {
-        "manual"
-    } else {
-        "background"
-    };
-    let _ = app.emit("triage-updated", trigger);
-    Ok(())
+    Ok(progress)
 }
 
-/// Run triage over the pending articles of one view, in batches of 12. Each
-/// batch is gated by the PR-01 budget router and its usage recorded; a hard
-/// budget block stops the run with `BudgetPaused` instead of failing. Low
-/// scores are persisted; `articles.is_read` is never touched.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn triage_run_batch(
@@ -6707,27 +6679,15 @@ pub async fn triage_run_batch(
     run_id: String,
     query: ArticleQuery,
     unread_only: bool,
-    include_failed: Option<bool>,
+    mode: TriageMode,
     limit: Option<i64>,
-    bypass_budget_once: Option<bool>,
-    on_event: Channel<TriageProgressEvent>,
-) -> AppResult<()> {
-    // Registered so the shared `ai_chat_abort` command can stop a batch
-    // mid-stream, exactly like every other AI run.
+    on_event: Channel<TriageProgress>,
+) -> AppResult<TriageProgress> {
     let cancel = state.register_ai_run(&run_id, None);
     let result = run_triage_batch_inner(
-        &app,
-        state.inner(),
-        run_id.clone(),
-        query,
-        unread_only,
-        include_failed.unwrap_or(false),
-        limit.unwrap_or(48),
-        bypass_budget_once.unwrap_or(false),
-        Some(on_event),
+        &app, state.inner(), query, unread_only, mode, limit, Some(on_event),
         Some(Arc::clone(&cancel)),
-    )
-    .await;
+    ).await;
     state.finish_ai_run(&run_id, &cancel);
     result
 }

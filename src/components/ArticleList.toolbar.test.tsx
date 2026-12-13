@@ -31,6 +31,15 @@ const h = vi.hoisted(() => ({
   listArticles: vi.fn(async () => []),
   articleIndex: vi.fn(async () => null),
   markAllRead: vi.fn(async () => 0),
+  triageGetCounts: vi.fn(async () => ({
+    untriaged: 129, pick: 0, lowReview: 0, failed: 2, allVisible: 131,
+    read: { total: 0, scored: 0, pending: 0, failed: 0 },
+    unread: { total: 131, scored: 0, pending: 129, failed: 2 },
+  })),
+  triageRunBatch: vi.fn(async () => ({
+    total: 131, done: 131, high: 0, low: 0, failed: 0,
+    cancelled: false, budgetPaused: false, imagesSent: 0, textFallback: false,
+  })),
   setSetting: vi.fn(async () => {}),
 }));
 
@@ -43,12 +52,15 @@ vi.mock("../api", async (importOriginal) => {
     listArticles: h.listArticles,
     articleIndex: h.articleIndex,
     markAllRead: h.markAllRead,
+    triageGetCounts: h.triageGetCounts,
+    triageRunBatch: h.triageRunBatch,
     setSetting: h.setSetting,
   };
 });
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
+  h.triageRunBatch.mockClear();
   h.getSetting.mockReset().mockResolvedValue(null);
   h.setSetting.mockReset().mockResolvedValue(undefined);
   useUi.setState({
@@ -56,6 +68,7 @@ beforeEach(async () => {
     queryLabel: "All",
     unreadOnly: false,
     sortOldest: false,
+    triageFilter: "all",
     listAnchor: 0,
     selectedArticleId: null,
     viewMode: "list",
@@ -69,11 +82,11 @@ afterEach(async () => {
   await flushVirtualizerTimers();
 });
 
-const renderToolbar = () => {
+const renderToolbar = (onToast: (message: string) => void = () => {}) => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <ArticleList onToast={() => {}} />
+      <ArticleList onToast={onToast} />
     </QueryClientProvider>,
   );
 };
@@ -94,7 +107,8 @@ describe("ArticleList toolbar controls", () => {
     const toolbar = container.querySelector(".list-toolbar");
     const toolbarActions = toolbar?.querySelector(".list-toolbar-actions");
     expect(toolbarActions).toBeTruthy();
-    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(4);
+    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(5);
+    expect(toolbarActions!.querySelectorAll(".triage-controls button")).toHaveLength(2);
     expect(toggle.closest(".list-toolbar")).toBe(toolbar);
     expect(dedupBtn!.closest(".list-toolbar")).toBe(toolbar);
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
@@ -117,6 +131,60 @@ describe("ArticleList toolbar controls", () => {
       expect(h.setSetting).toHaveBeenCalledWith("list_translate_mode", "off");
       expect(toggle.getAttribute("aria-pressed")).toBe("false");
     });
+  });
+
+  it("shows all reading states in the current folder and explains hidden pending rows", async () => {
+    await i18n.changeLanguage("zh");
+    const query = { kind: "folder", value: 1 } as const;
+    act(() => useUi.setState({ query, unreadOnly: true }));
+    const old = h.triageGetCounts.getMockImplementation()!;
+    h.triageGetCounts.mockResolvedValue({
+      untriaged: 0, pick: 0, lowReview: 0, failed: 0, allVisible: 80,
+      unread: { total: 80, scored: 80, pending: 0, failed: 0 },
+      read: { total: 173, scored: 120, pending: 53, failed: 0 },
+    });
+    h.triageRunBatch.mockResolvedValueOnce({
+      done: 0, total: 0, high: 0, low: 0, failed: 0,
+      cancelled: false, budgetPaused: false, imagesSent: 0, textFallback: false,
+    });
+    try {
+      const onToast = vi.fn();
+      const view = renderToolbar(onToast);
+      fireEvent.click(await view.findByRole("button", { name: i18n.t("triage.options") }));
+      const table = await view.findByRole("table");
+      const rows = Array.from(table.querySelectorAll("tbody tr"), row =>
+        Array.from(row.children, cell => cell.textContent));
+      expect(rows).toEqual([
+        ["未读", "80", "80", "0", "0"],
+        ["已读", "173", "120", "53", "0"],
+        ["合计", "253", "200", "53", "0"],
+      ]);
+      fireEvent.click(view.getByRole("menuitem", { name: i18n.t("triage.runCurrent") }));
+      await waitFor(() => expect(onToast).toHaveBeenCalledWith(
+        "当前 80 篇未读文章均已分诊。 另有 53 篇已读文章未分诊，按 V 显示已读后可继续。",
+      ));
+      expect(h.triageGetCounts).toHaveBeenLastCalledWith(query, true);
+    } finally {
+      h.triageGetCounts.mockImplementation(old);
+    }
+  });
+
+  it.each([true, false])("confirms library-wide triage with unreadOnly=%s", async (unreadOnly) => {
+    act(() => useUi.setState({ query: { kind: "feed", value: 3 } }));
+    const view = renderToolbar();
+    fireEvent.click(await view.findByRole("button", { name: i18n.t("triage.options") }));
+    fireEvent.click(view.getByRole("menuitem", {
+      name: i18n.t(unreadOnly ? "triage.runUnread" : "triage.runAll"),
+    }));
+    const dialog = await view.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("131");
+    expect(h.triageRunBatch).not.toHaveBeenCalled();
+    fireEvent.click(dialog.querySelector("button.primary")!);
+    await waitFor(() => expect(h.triageRunBatch).toHaveBeenCalledWith(
+      expect.any(String),
+      { query: { kind: "all" }, mode: "all", unreadOnly, limit: 131 },
+      expect.any(Function),
+    ));
   });
 
   it("hides the AI dedup action button in starred view while keeping the translate toggle", async () => {

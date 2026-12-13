@@ -849,11 +849,23 @@ pub struct InterestSignal {
     pub updated_at: String,
 }
 
+/// Exclusive counts for one reading state, including low-score articles.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageBreakdown {
+    pub total: i64,
+    pub scored: i64,
+    pub pending: i64,
+    pub failed: i64,
+}
+
 /// Counts for the four filter pills, computed with the same visibility rules
 /// the list query uses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriageCounts {
+    pub read: TriageBreakdown,
+    pub unread: TriageBreakdown,
     pub all_visible: i64,
     pub pick: i64,
     pub untriaged: i64,
@@ -861,42 +873,25 @@ pub struct TriageCounts {
     pub failed: i64,
 }
 
-/// Progress streamed over an ipc::Channel while a triage run is in flight.
-#[derive(Debug, Clone, Serialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "type",
-    content = "data"
-)]
-pub enum TriageProgressEvent {
-    Started { run_id: String, total: usize },
-    BatchDone {
-        run_id: String,
-        done: usize,
-        total: usize,
-        high: usize,
-        low: usize,
-        failed: usize,
-    },
-    BudgetPaused {
-        run_id: String,
-        done: usize,
-        remaining: usize,
-    },
-    Done {
-        run_id: String,
-        done: usize,
-        high: usize,
-        low: usize,
-        failed: usize,
-        cancelled: bool,
-    },
+/// Live snapshot sent after each committed batch and returned on completion.
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageProgress {
+    pub total: usize,
+    pub done: usize,
+    pub high: usize,
+    pub low: usize,
+    pub failed: usize,
+    pub cancelled: bool,
+    pub budget_paused: bool,
+    pub images_sent: usize,
+    pub text_fallback: bool,
 }
 
 /// One article's prompt-sized text, as the triage batch hands it to the model.
 #[derive(Debug, Clone)]
 pub struct TriageArticleInput {
+    pub folder_id: Option<i64>,
     pub id: i64,
     pub feed_title: String,
     pub title: String,

@@ -21,6 +21,7 @@ mod scheduler;
 mod state;
 mod translate;
 mod tray;
+mod triage_images;
 mod web_server;
 
 use ingestion::discovery::{self, DeepLink};

@@ -216,25 +216,19 @@ pub async fn refresh_all(
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app.state::<AppState>();
-                let run_id = format!(
-                    "auto-{}",
-                    chrono::Utc::now().timestamp_millis()
-                );
                 match crate::commands::run_triage_batch_inner(
                     &app,
                     state.inner(),
-                    run_id,
                     crate::models::ArticleQuery::All,
                     true,
-                    false,
-                    crate::triage::REFRESH_TRIAGE_LIMIT,
-                    false,
+                    crate::commands::TriageMode::Refresh,
+                    None,
                     None,
                     None,
                 )
                 .await
                 {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(e) => log::debug!("auto triage after refresh failed: {e}"),
                 }
             });

@@ -78,6 +78,9 @@ The core enhancements over upstream, following the storyline "subscribe → read
 - Score incoming articles without FOMO: the LLM outputs a 0–10 base score, tags, and a short reason, which Rust combines with your deterministic local interest profile.
 - Never auto-delete or auto-mark read: low-score items collapse into a review drawer with one-click **Rescue** and batch mark-read (with 6-second undo).
 - Filter the list with `All | Pick | Untriaged | Low` pills, or drive triage from the CLI with `papr triage` and `papr list --triage`.
+- Set the number of articles per click in **Settings → AI & Models → AI triage**. The default is 48 and the range is 1–10,000. Repeated clicks queue runs in order. Each run skips articles that already have scores. Automatic runs after refresh respect this limit and process at most 36 unread articles.
+- The triage menu breaks down the current scope by unread, read and total. Scored includes low scores. Pending excludes failed attempts, which have a separate count.
+- The arrow beside AI triage lets you retry failures or process all unread articles or the entire library. Both library actions ask for confirmation and bypass the per-click limit. Pause and resume as needed. The app saves completed batches, checks the monthly budget before each request and sends up to 12 articles at a time. It uses the routed model’s output limit and retries truncated batches in smaller groups.
 
 ### 🗂️ 5. Topics — Automatic Topic Categorization ([#38](https://github.com/AmintaCCCP/papr/pull/38))
 

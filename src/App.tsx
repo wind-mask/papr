@@ -767,14 +767,8 @@ export default function App() {
             refreshing={refreshing}
             onToast={showToast}
           />
-          {briefingOpen ? (
-            <AIBriefingView />
-          ) : (
-            <>
-              <ArticleList onToast={showToast} />
-              <Reader onToast={showToast} />
-            </>
-          )}
+          <ArticleList onToast={showToast} />
+          {briefingOpen ? <AIBriefingView /> : <Reader onToast={showToast} />}
           <AIChatPanel
             open={aiChatOpen}
             onClose={() => setAiChatOpen(false)}

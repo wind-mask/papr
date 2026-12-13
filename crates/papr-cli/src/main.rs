@@ -580,9 +580,9 @@ enum TriageCmd {
     Status,
     /// Triage pending articles with the configured AI model.
     Run {
-        /// Maximum articles to triage (default 40, cap 120).
-        #[arg(long, default_value_t = 40)]
-        limit: i64,
+        /// Maximum articles to triage (defaults to the app setting, cap 10000).
+        #[arg(long)]
+        limit: Option<i64>,
         /// Also retry articles whose last triage attempt failed.
         #[arg(long)]
         retry_failed: bool,
@@ -2568,39 +2568,32 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 Ok(())
             };
             check_budget(&conn)?;
-            let limit = limit.clamp(1, triage::MAX_TRIAGE_LIMIT);
-            let items = db::pending_triage_articles(
-                &conn,
-                &ArticleQuery::All,
-                true,
-                retry_failed,
-                limit,
-            )
-            .map_err(db_err)?;
-            if items.is_empty() {
+            let limit = limit.unwrap_or_else(|| triage::run_limit(&conn)).clamp(1, triage::MAX_TRIAGE_LIMIT);
+            let candidates = if retry_failed { db::TriageCandidates::Both } else { db::TriageCandidates::Pending };
+            let ids = db::pending_triage_ids(&conn, &ArticleQuery::All, true, candidates, Some(limit))
+                .map_err(db_err)?;
+            if ids.is_empty() {
                 return ok_line("no pending articles to triage".into());
             }
+            let mut queue = triage::TriageQueue::new(ids, true);
             let client = http_client()?;
             let model = cfg.model().to_string();
             let mut done = 0usize;
             let mut high = 0usize;
             let mut low = 0usize;
             let mut failed = 0usize;
-            for batch in items.chunks(triage::TRIAGE_BATCH_SIZE) {
-                // Re-check before every batch: earlier batches in this run may
-                // have spent enough to cross the monthly cap.
+            while queue.remaining() > 0 {
+                let batch = queue.next_batch(&conn).map_err(db_err)?;
+                if batch.is_empty() {
+                    break;
+                }
                 check_budget(&conn)?;
-                let (system, user) = triage::build_triage_messages(batch);
                 let started = std::time::Instant::now();
-                let (text, usage) = ai::complete_chat_usage(
-                    &client,
-                    &cfg,
-                    &system,
-                    &user,
-                    cfg.limits.max_output_tokens,
-                )
-                .await
-                .map_err(|e| AxiError::runtime(format!("AI request failed: {e}")))?;
+                let outcome = match triage::request_triage(&client, &cfg, &batch, &queue.prompt, &[], None).await {
+                    Err(e) if e.code_str() == "aiContextExceeded" && queue.split_retry(&batch) => continue,
+                    result => result.map_err(|e| AxiError::runtime(format!("AI request failed: {e}")))?,
+                };
+                let usage = outcome.usage;
                 let cost = ai::estimate_cost_usd(
                     &model,
                     cfg.is_local(),
@@ -2620,18 +2613,27 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                         estimated_usd: cost,
                         is_estimated: usage.is_estimated,
                         latency_ms: started.elapsed().as_millis() as i64,
-                        status: "ok",
+                        status: if outcome.completed { "ok" } else { "error" },
                     },
                 )
                 .map_err(db_err)?;
-                let expected: std::collections::HashSet<i64> =
-                    batch.iter().map(|a| a.id).collect();
-                let parsed = triage::parse_triage_llm_json(&text, &expected);
+                if outcome.truncated && queue.split_retry(&batch) {
+                    continue;
+                }
+                if !outcome.completed && !outcome.truncated {
+                    return Err(AxiError::runtime("AI triage response interrupted"));
+                }
+                let expected = batch.iter().map(|a| a.id).collect();
+                let parsed = if outcome.completed {
+                    triage::parse_triage_llm_json(&outcome.text, &expected)
+                } else {
+                    Default::default()
+                };
                 // Read thresholds at commit time: the user may have changed
                 // them while this batch was in flight.
                 let (high_th, low_th) = triage::triage_thresholds(&conn);
                 let stats = triage::apply_triage_results(
-                    &conn, batch, &parsed, &model, high_th, low_th,
+                    &conn, &batch, &parsed, &model, high_th, low_th,
                 )
                 .map_err(db_err)?;
                 done += batch.len();

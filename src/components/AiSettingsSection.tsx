@@ -1319,6 +1319,17 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
     queryKey: ["setting", "triage_auto_on_refresh"],
     queryFn: () => api.getSetting("triage_auto_on_refresh"),
   });
+  const limitQ = useQuery({
+    queryKey: ["setting", "triage_run_limit"],
+    queryFn: () => api.getSetting("triage_run_limit"),
+  });
+  const imagesQ = useQuery({
+    queryKey: ["setting", "triage_images"],
+    queryFn: () => api.getSetting("triage_images"),
+  });
+  const [limitDraft, setLimitDraft] = useState<string | null>(null);
+  const limit = limitDraft ?? limitQ.data ?? "48";
+  const validLimit = Number.isInteger(Number(limit)) && Number(limit) >= 1 && Number(limit) <= 10000;
   const highQ = useQuery({
     queryKey: ["setting", "triage_high_threshold"],
     queryFn: () => api.getSetting("triage_high_threshold"),
@@ -1339,7 +1350,7 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
   const [newTag, setNewTag] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
 
-  const settingsError = autoQ.isError || highQ.isError || lowQ.isError;
+  const settingsError = autoQ.isError || highQ.isError || lowQ.isError || limitQ.isError || imagesQ.isError;
   // Seed only after every query succeeds: `isFetched` is also true on error,
   // which would lock the defaults in until the component remounts.
   if (!seeded && autoQ.isSuccess && highQ.isSuccess && lowQ.isSuccess) {
@@ -1410,6 +1421,8 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
             type="button"
             onClick={() => {
               if (autoQ.isError) void autoQ.refetch();
+              if (limitQ.isError) void limitQ.refetch();
+              if (imagesQ.isError) void imagesQ.refetch();
               if (highQ.isError) void highQ.refetch();
               if (lowQ.isError) void lowQ.refetch();
             }}
@@ -1418,6 +1431,39 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           </button>
         </div>
       )}
+      <Row label={t("triage.runLimit")} desc={t("triage.runLimitDesc")}>
+        <input
+          className="s-text-input"
+          type="number"
+          min={1}
+          max={10000}
+          step={1}
+          disabled={!limitQ.isSuccess}
+          value={limit}
+          aria-invalid={!validLimit}
+          onChange={(e) => setLimitDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+          onBlur={() => {
+            if (limitDraft === null || !validLimit) return;
+            void persist("triage_run_limit", String(Number(limit))).then(() => {
+              setLimitDraft((current) => current === limit ? null : current);
+            });
+          }}
+        />
+      </Row>
+      {!validLimit && <div role="alert" className="settings-group-desc">{t("error.triageInvalidLimit")}</div>}
+      <Row label={t("triage.images")} desc={t("triage.imagesDesc")}>
+        <Select
+          value={imagesQ.data ?? "off"}
+          options={[
+            { value: "off", label: t("triage.imagesOff") },
+            { value: "strong", label: t("settings.ai.tierStrong") },
+            { value: "fast", label: t("settings.ai.tierFast") },
+            { value: "both", label: t("triage.imagesBoth") },
+          ]}
+          onChange={(value) => void persist("triage_images", value)}
+        />
+      </Row>
       <Row label={t("triage.autoOnRefresh")} desc={t("triage.autoOnRefreshDesc")}>
         <Toggle
           checked={auto}

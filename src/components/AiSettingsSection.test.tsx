@@ -130,6 +130,26 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("AiSettingsSection", () => {
+  it("validates the per-click limit and opts into triage images by model slot", async () => {
+    const view = renderSection();
+    const limit = await view.findByLabelText(i18n.t("triage.runLimit")) as HTMLInputElement;
+    await waitFor(() => expect(limit.disabled).toBe(false));
+    expect(limit.value).toBe("48");
+    for (const value of ["0", "1.5", "10001"]) {
+      fireEvent.change(limit, { target: { value } });
+      fireEvent.blur(limit);
+      expect(limit.getAttribute("aria-invalid")).toBe("true");
+    }
+    expect(h.setSetting).not.toHaveBeenCalled();
+    fireEvent.change(limit, { target: { value: "125" } });
+    fireEvent.blur(limit);
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledWith("triage_run_limit", "125"));
+    const images = view.getByLabelText(i18n.t("triage.images")) as HTMLSelectElement;
+    expect(images.value).toBe("off");
+    fireEvent.change(images, { target: { value: "fast" } });
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledWith("triage_images", "fast"));
+  });
+
   it("does not offer an unsupported engine or show a stalled index for a stale choice", async () => {
     h.embeddingGetStatus.mockResolvedValue({ ...indexStatus, builtinSupported: false });
     const view = renderSection();

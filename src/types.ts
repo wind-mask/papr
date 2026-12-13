@@ -432,7 +432,16 @@ export interface InterestSignal {
   updatedAt: string;
 }
 
+export interface TriageBreakdown {
+  total: number;
+  scored: number;
+  pending: number;
+  failed: number;
+}
+
 export interface TriageCounts {
+  read: TriageBreakdown;
+  unread: TriageBreakdown;
   allVisible: number;
   pick: number;
   untriaged: number;
@@ -440,31 +449,24 @@ export interface TriageCounts {
   failed: number;
 }
 
-export type TriageProgressEvent =
-  | { type: "started"; data: { runId: string; total: number } }
-  | {
-      type: "batchDone";
-      data: {
-        runId: string;
-        done: number;
-        total: number;
-        high: number;
-        low: number;
-        failed: number;
-      };
-    }
-  | { type: "budgetPaused"; data: { runId: string; done: number; remaining: number } }
-  | {
-      type: "done";
-      data: {
-        runId: string;
-        done: number;
-        high: number;
-        low: number;
-        failed: number;
-        cancelled: boolean;
-      };
-    };
+export interface TriageRequest {
+  query: ArticleQuery;
+  unreadOnly: boolean;
+  mode: "batch" | "retry" | "all";
+  limit?: number;
+}
+
+export interface TriageProgress {
+  total: number;
+  done: number;
+  high: number;
+  low: number;
+  failed: number;
+  cancelled: boolean;
+  budgetPaused: boolean;
+  imagesSent: number;
+  textFallback: boolean;
+}
 
 // Mirrors the adjacently-tagged Rust `ArticleQuery` enum.
 export type ArticleQuery =

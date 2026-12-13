@@ -610,9 +610,18 @@ async fn validate_and_resolve_public_url(raw: &str) -> AppResult<(url::Url, Stri
 /// resolution to the validated public `SocketAddr`s on each hop, and streams
 /// chunks up to `MAX_IMAGE_BYTES`.
 async fn fetch_public_image_bytes(raw_url: &str, page_url: Option<&str>) -> AppResult<Vec<u8>> {
+    fetch_limited_image(raw_url, page_url, MAX_IMAGE_BYTES).await
+}
+
+pub(crate) async fn fetch_limited_image(
+    raw_url: &str, page_url: Option<&str>, max_bytes: u64,
+) -> AppResult<Vec<u8>> {
     let mut current_url = raw_url.to_string();
     for _hop in 0..=MAX_IMAGE_REDIRECTS {
         let (parsed, host, addrs) = validate_and_resolve_public_url(&current_url).await?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(AppError::code("badImageUrl"));
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
@@ -654,12 +663,12 @@ async fn fetch_public_image_bytes(raw_url: &str, page_url: Option<&str>) -> AppR
                 last_err = AppError::other(format!("HTTP {}", resp.status()));
                 continue;
             }
-            if resp.content_length().is_some_and(|n| n > MAX_IMAGE_BYTES) {
+            if resp.content_length().is_some_and(|n| n > max_bytes) {
                 return Err(AppError::code("imageTooLarge"));
             }
             let mut buf = Vec::new();
             while let Some(chunk) = resp.chunk().await? {
-                if buf.len() as u64 + chunk.len() as u64 > MAX_IMAGE_BYTES {
+                if buf.len() as u64 + chunk.len() as u64 > max_bytes {
                     return Err(AppError::code("imageTooLarge"));
                 }
                 buf.extend_from_slice(&chunk);

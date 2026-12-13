@@ -937,6 +937,10 @@ pub fn delete_folder(conn: &Connection, id: i64) -> AppResult<()> {
         params![id, parent],
     )?;
     tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+    let mut prefs = crate::triage::preferences::Preferences::load(&tx)?;
+    if prefs.folder_prompts.remove(&id).is_some() {
+        prefs.save(&tx)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -2733,7 +2737,7 @@ fn triage_condition(
     match triage_filter? {
         TriageFilter::All => Some("(t.status IS NULL OR t.status != 'low')"),
         TriageFilter::Pick => Some("t.status IN ('high', 'rescued')"),
-        TriageFilter::Untriaged => Some("(t.status IS NULL OR t.status = 'failed')"),
+        TriageFilter::Untriaged => Some("t.status IS NULL"),
         TriageFilter::Low => Some("t.status = 'low'"),
     }
 }
@@ -6411,45 +6415,58 @@ pub fn get_triage_counts(
         query,
         ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
     );
-    // One conditional aggregate reads every pill count from the same snapshot,
-    // so an article cannot be reported as both `pick` and `low_review` when a
-    // concurrent write flips its status between two queries.
-    let visible = if protected_view {
-        "1=1"
-    } else {
-        "(t.status IS NULL OR t.status != 'low')"
-    };
-    let (clauses, binds) = article_filter(query, unread_only);
+    // Keep both reading states in a single snapshot even when the toolbar
+    // hides read articles. Only the list filter counts follow that toggle.
+    let (clauses, binds) = article_filter(query, false);
     let sql = format!(
-        "SELECT
-             COALESCE(SUM(CASE WHEN {visible} THEN 1 ELSE 0 END), 0),
-             COALESCE(SUM(CASE WHEN t.status IN ('high', 'rescued') THEN 1 ELSE 0 END), 0),
-             COALESCE(SUM(CASE WHEN (t.status IS NULL OR t.status = 'failed') THEN 1 ELSE 0 END), 0),
-             COALESCE(SUM(CASE WHEN t.status = 'low' THEN 1 ELSE 0 END), 0),
-             COALESCE(SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END), 0)
+        "SELECT a.is_read, COUNT(*),
+                SUM(t.status IS NULL),
+                COUNT(*) FILTER (WHERE t.status = 'failed'),
+                COUNT(*) FILTER (WHERE t.status IN ('high','rescued')),
+                COUNT(*) FILTER (WHERE t.status = 'low')
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
-         WHERE {}",
+         WHERE {} GROUP BY a.is_read",
         clauses.join(" AND ")
     );
-    let (all_visible, pick, untriaged, low_review, failed) =
-        conn.query_row(&sql, params_from_iter(binds.iter()), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
-    Ok(TriageCounts {
-        all_visible,
-        pick,
-        untriaged,
-        low_review,
-        failed,
-    })
+    let mut counts = TriageCounts {
+        read: TriageBreakdown::default(),
+        unread: TriageBreakdown::default(),
+        all_visible: 0,
+        pick: 0,
+        untriaged: 0,
+        low_review: 0,
+        failed: 0,
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(binds.iter()))?;
+    while let Some(row) = rows.next()? {
+        let read = row.get::<_, bool>(0)?;
+        let total: i64 = row.get(1)?;
+        let pending: i64 = row.get(2)?;
+        let failed: i64 = row.get(3)?;
+        let group = if read {
+            &mut counts.read
+        } else {
+            &mut counts.unread
+        };
+        *group = TriageBreakdown {
+            total,
+            scored: total - pending - failed,
+            pending,
+            failed,
+        };
+        if !read || !unread_only {
+            let low: i64 = row.get(5)?;
+            counts.all_visible += if protected_view { total } else { total - low };
+            counts.pick += row.get::<_, i64>(4)?;
+            counts.untriaged += pending;
+            counts.low_review += low;
+            counts.failed += failed;
+        }
+    }
+    Ok(counts)
 }
 
 /// Mark the given *low, unread* articles read after the user explicitly
@@ -6575,15 +6592,22 @@ pub fn rescue_article_triage(
     Ok(tags.into_iter().map(|(_, display)| display).collect())
 }
 
-/// Untriaged / failed articles in one view, as prompt-sized inputs. `failed`
-/// rows are included only when `include_failed` is set (the retry action).
-pub fn pending_triage_articles(
+#[derive(Clone, Copy)]
+pub enum TriageCandidates {
+    Pending,
+    Failed,
+    Both,
+}
+
+/// Snapshot only IDs, so a library run has a stable end even as feeds refresh.
+/// Fetch article text just before each request, never for the whole library.
+pub fn pending_triage_ids(
     conn: &Connection,
     query: &ArticleQuery,
     unread_only: bool,
-    include_failed: bool,
-    limit: i64,
-) -> AppResult<Vec<TriageArticleInput>> {
+    candidates: TriageCandidates,
+    limit: Option<i64>,
+) -> AppResult<Vec<i64>> {
     // A topic *is* its match rows, so filtering candidates to them means a
     // brand-new (or emptied) topic has nothing to triage and can never get its
     // first match. Widen only the triage candidate scope to untriaged articles
@@ -6609,10 +6633,10 @@ pub fn pending_triage_articles(
         }
         _ => article_filter(query, unread_only),
     };
-    let status_clause = if include_failed {
-        "(t.status IS NULL OR t.status = 'failed')"
-    } else {
-        "t.status IS NULL"
+    let status_clause = match candidates {
+        TriageCandidates::Pending => "t.status IS NULL",
+        TriageCandidates::Failed => "t.status = 'failed'",
+        TriageCandidates::Both => "(t.status IS NULL OR t.status = 'failed')",
     };
     clauses.push(status_clause.into());
     // A topic run's model budget goes to articles that already match the topic
@@ -6635,8 +6659,14 @@ pub fn pending_triage_articles(
             "datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC".to_string(),
         ),
     };
+    // On resume, an earlier failed attempt must not crowd out unseen rows.
+    let order = if matches!(candidates, TriageCandidates::Both) {
+        format!("t.status IS NOT NULL, {order}")
+    } else {
+        order
+    };
     let sql = format!(
-        "SELECT a.id, f.title, a.title, substr(a.body_text, 1, 240)
+        "SELECT a.id
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
@@ -6647,18 +6677,41 @@ pub fn pending_triage_articles(
         clauses.join(" AND "),
         binds.len() + 1
     );
+    binds.push(Value::Integer(limit.map_or(-1, |n| n.max(0))));
     let mut stmt = conn.prepare(&sql)?;
-    let params_vec: Vec<Value> = binds.into_iter().chain(std::iter::once(Value::Integer(limit))).collect();
-    let rows = stmt
-        .query_map(params_from_iter(params_vec.iter()), |r| {
+    let ids = stmt
+        .query_map(params_from_iter(binds), |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// A queued article may already have been triaged by the CLI, read, or deleted.
+pub(crate) fn triage_inputs(
+    conn: &Connection,
+    ids: &[i64],
+    unread_only: bool,
+) -> AppResult<Vec<TriageArticleInput>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id, f.title, a.title, substr(a.body_text, 1, 240), f.folder_id
+         FROM articles a JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE a.id = ?1 AND (?2 = 0 OR a.is_read = 0)
+           AND (t.status IS NULL OR t.status = 'failed')",
+    )?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(row) = stmt.query_row(params![id, unread_only], |r| {
             Ok(TriageArticleInput {
+                folder_id: r.get(4)?,
                 id: r.get(0)?,
                 feed_title: r.get(1)?,
                 title: r.get(2)?,
                 snippet: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        }).optional()? {
+            rows.push(row);
+        }
+    }
     Ok(rows)
 }
 
@@ -13928,9 +13981,9 @@ mod tests {
         // The topic has no match rows yet — the triage run must still see the
         // untriaged article, or it could never produce a first match.
         let rows =
-            pending_triage_articles(&conn, &ArticleQuery::Topic(topic_id), false, false, 10)
+            pending_triage_ids(&conn, &ArticleQuery::Topic(topic_id), false, TriageCandidates::Pending, Some(10))
                 .unwrap();
-        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![article_id]);
+        assert_eq!(rows, vec![article_id]);
 
         // Scoped like the matcher: it only ever places standard articles
         // inside the rematch window, so those are the only candidates worth a
@@ -13955,9 +14008,9 @@ mod tests {
         )
         .unwrap();
         let rows =
-            pending_triage_articles(&conn, &ArticleQuery::Topic(topic_id), false, false, 10)
+            pending_triage_ids(&conn, &ArticleQuery::Topic(topic_id), false, TriageCandidates::Pending, Some(10))
                 .unwrap();
-        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![article_id]);
+        assert_eq!(rows, vec![article_id]);
     }
 
     #[test]
