@@ -845,6 +845,22 @@ pub async fn engine_uninstall(state: State<'_, AppState>) -> AppResult<()> {
     state.engine.uninstall().await
 }
 
+/// The marketplace sends a concrete path. Keep accepting full subscription
+/// URLs without treating a malformed URL as a literal route.
+fn rsshub_test_path(input: &str) -> Option<String> {
+    let input = input.trim();
+    let route = if input.starts_with('/') {
+        input.trim_matches('/').to_owned()
+    } else {
+        rsshub::route_from_url(input)?
+    };
+    let path = route.split(['?', '#']).next()?;
+    if path.trim().is_empty() || route.chars().any(char::is_control) {
+        return None;
+    }
+    Some(route)
+}
+
 /// Probe one route through the local engine — the marketplace's "test"
 /// button. Ensures the engine is running (starting it with the user's merged
 /// route environment), fetches the route with the concrete values the
@@ -855,13 +871,7 @@ pub async fn rsshub_test_route(
     state: State<'_, AppState>,
     path: String,
 ) -> AppResult<ParserTestResult> {
-    let route = rsshub::route_from_url(&path)
-        .or_else(|| {
-            let normalized = normalize_route_path(&path);
-            rsshub::route_from_url(&normalized)
-        })
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| AppError::code("rsshubRouteInvalid"))?;
+    let route = rsshub_test_path(&path).ok_or_else(|| AppError::code("rsshubRouteInvalid"))?;
 
     let env = {
         let conn = state.read().await;
@@ -6941,6 +6951,40 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use tauri::{Listener, test::mock_app};
+
+    #[test]
+    fn rsshub_test_path_accepts_marketplace_paths_and_subscription_urls() {
+        for input in [
+            "/github/activity/DIYgod",
+            "rsshub:///github/activity/DIYgod",
+            "RSSHub://github/activity/DIYgod",
+        ] {
+            assert_eq!(
+                rsshub_test_path(input).as_deref(),
+                Some("github/activity/DIYgod")
+            );
+        }
+        assert_eq!(
+            rsshub_test_path("/rss/https%3A//example.org/feed?limit=10").as_deref(),
+            Some("rss/https%3A//example.org/feed?limit=10")
+        );
+    }
+
+    #[test]
+    fn rsshub_test_path_rejects_missing_paths_and_unrelated_urls() {
+        for input in [
+            "",
+            " / ",
+            "///",
+            "/?limit=1",
+            "rsshub://",
+            "rsshub:///",
+            "https://example.org/feed",
+            "/github/\nactivity",
+        ] {
+            assert_eq!(rsshub_test_path(input), None, "{input:?}");
+        }
+    }
 
     // --- summary prompt: custom-prompt fallback + language directive ---
 
