@@ -174,7 +174,7 @@ beforeEach(() => {
   useUi.setState({
     query: { kind: "all" },
     unreadOnly: false,
-    sortOldest: false,
+    articleSort: "newest",
     listAnchor: PAGE,
     selectedArticleId: null,
     importanceOrder: null,
@@ -209,7 +209,7 @@ const mountAndAwaitTrigger = async () => {
       { kind: "all" },
       false,
       null,
-      false,
+      "newest",
       PAGE,
       0,
       "all",
@@ -261,13 +261,13 @@ describe("ArticleList (upward pagination scroll compensation)", () => {
   // (CodeRabbit follow-up on the original default-ordering version).
   it("compensates from the in-flight scroll position, not the trigger-time capture", async () => {
     // Importance ordering for this exact list context — `key` must equal
-    // currentListKey(query, unreadOnly, sortOldest) or ArticleList silently
+    // currentListKey(query, unreadOnly, articleSort) or ArticleList silently
     // falls back to the default order (see the items memo). Scored ids pin to
     // the top in this order; unscored rows keep their natural order behind
     // them (see SCORED above for why 61 and 65 must be among them).
     useUi.setState({
       importanceOrder: {
-        key: currentListKey({ kind: "all" }, false, false, "all"),
+        key: currentListKey({ kind: "all" }, false, "newest", "all"),
         ids: SCORED,
       },
     });
@@ -345,7 +345,7 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
     useUi.setState({
       query: folder,
       unreadOnly: true,
-      sortOldest: false,
+      articleSort: "newest",
       listAnchor: 0,
       selectedArticleId: null,
       importanceOrder: null,
@@ -363,7 +363,7 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
         folder,
         true,
         null,
-        false,
+        "newest",
         PAGE,
         0,
         "all",
@@ -407,7 +407,7 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
     useUi.setState({
       query: folder,
       unreadOnly: true,
-      sortOldest: false,
+      articleSort: "newest",
       listAnchor: 0,
       selectedArticleId: null,
       importanceOrder: null,

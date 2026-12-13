@@ -4,7 +4,7 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 import { useUi } from "../store";
-import type { ArticleQuery, ArticleSummary, TriageFilter } from "../types";
+import type { ArticleQuery, ArticleSort, ArticleSummary, TriageFilter } from "../types";
 
 /** Canonical signature of a list context (view + filters, not the paging
  *  anchor). Everything that asks "is this still the same list the user was
@@ -14,10 +14,10 @@ import type { ArticleQuery, ArticleSummary, TriageFilter } from "../types";
 export function currentListKey(
   query: ArticleQuery,
   unreadOnly: boolean,
-  sortOldest: boolean,
+  articleSort: ArticleSort,
   triageFilter: TriageFilter,
 ): string {
-  return `${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${triageFilter}`;
+  return `${JSON.stringify(query)}|${unreadOnly}|${articleSort}|${triageFilter}`;
 }
 
 /** Reorder `items` into the id sequence `ids` (the AI importance ordering).
@@ -155,7 +155,7 @@ export function scrollCompensation(
  *  actually intersect what the user sees, never a fixed first page the
  *  paging anchor has moved away from. */
 export function loadedListRows(qc: QueryClient): ArticleSummary[] {
-  const { query, unreadOnly, sortOldest, listAnchor, triageFilter, topicDetailItems } =
+  const { query, unreadOnly, articleSort, listAnchor, triageFilter, topicDetailItems } =
     useUi.getState();
   // In topic detail mode TopicDetailList owns the visible rows (its own query,
   // filters and sort); the generic list behind it is display:none. Score what
@@ -165,7 +165,7 @@ export function loadedListRows(qc: QueryClient): ArticleSummary[] {
     "articles",
     query,
     unreadOnly,
-    sortOldest,
+    articleSort,
     listAnchor,
     triageFilter,
   ]) as { pages: ArticleSummary[][] } | undefined;
@@ -173,7 +173,7 @@ export function loadedListRows(qc: QueryClient): ArticleSummary[] {
 }
 
 export function readCurrentItems(qc: QueryClient): ArticleSummary[] {
-  const { query, unreadOnly, sortOldest, importanceOrder, triageFilter, topicDetailItems } =
+  const { query, unreadOnly, articleSort, importanceOrder, triageFilter, topicDetailItems } =
     useUi.getState();
   // The topic detail list owns its own query and sort, so the hidden generic
   // list's cache is not what the user sees; TopicDetailList mirrors its rows
@@ -186,7 +186,7 @@ export function readCurrentItems(qc: QueryClient): ArticleSummary[] {
   // active for this list, navigation walks the reordered window too.
   if (
     importanceOrder &&
-    importanceOrder.key === currentListKey(query, unreadOnly, sortOldest, triageFilter)
+    importanceOrder.key === currentListKey(query, unreadOnly, articleSort, triageFilter)
   ) {
     return applyIdOrder(items, importanceOrder.ids);
   }

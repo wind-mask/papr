@@ -7,6 +7,7 @@ import { relTime } from "../lib/feedMeta";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useRevealSelected } from "../hooks/useRevealSelected";
+import ArticleSortOptions from "./ArticleSortOptions";
 import TriageBadge from "./TriageBadge";
 import { useUi } from "../store";
 import type {
@@ -217,14 +218,18 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
             { value: "not_in_briefing", label: t("topics.briefingNotIn") },
           ]}
         />
-        <button
-          className="topic-sort-toggle"
-          onClick={() => setSortBy((s) => (s === "score" ? "newest" : "score"))}
-          title={t("topics.sortToggleTitle")}
+        <select
+          className="s-select article-sort-select topic-sort-select"
+          value={sortBy}
+          aria-label={t("topics.sortToggleTitle")}
+          onChange={(event) => {
+            setSortBy(event.target.value as TopicArticleSort);
+            virt.scrollToOffset(0);
+          }}
         >
-          <Icon name={sortBy === "score" ? "sparkle" : "clock"} size={12} />
-          {sortBy === "score" ? t("topics.sortScore") : t("topics.sortNewest")}
-        </button>
+          <option value="score">{t("topics.sortScore")}</option>
+          <ArticleSortOptions />
+        </select>
       </div>
 
       <div className="list-scroll" ref={scrollRef}>

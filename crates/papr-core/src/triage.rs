@@ -1020,7 +1020,7 @@ mod tests {
             &query,
             true,
             None,
-            false,
+            ArticleSort::Newest,
             50,
             0,
             TriageFilter::Untriaged,
@@ -1101,7 +1101,7 @@ mod tests {
             &ArticleQuery::All,
             false,
             None,
-            false,
+            ArticleSort::Newest,
             50,
             0,
             TriageFilter::All,
@@ -1249,7 +1249,7 @@ mod tests {
             &ArticleQuery::Starred,
             false,
             None,
-            false,
+            ArticleSort::Newest,
             50,
             0,
             TriageFilter::All,
@@ -1263,7 +1263,7 @@ mod tests {
             &ArticleQuery::Starred,
             false,
             None,
-            false,
+            ArticleSort::Newest,
             50,
             0,
             TriageFilter::Pick,
@@ -1425,7 +1425,7 @@ mod tests {
             &ArticleQuery::All,
             false,
             None,
-            false,
+            ArticleSort::Newest,
             50,
             0,
             TriageFilter::All,
@@ -1593,6 +1593,106 @@ mod tests {
     }
 
     #[test]
+    fn score_order_is_global_stable_and_matches_article_index() {
+        let conn = test_conn();
+        let feed = db::insert_feed(
+            &conn,
+            "https://sort.test",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let high = add_article(&conn, feed, "high", "High");
+        let older = add_article(&conn, feed, "old", "Old");
+        let newer = add_article(&conn, feed, "new", "New");
+        let low = add_article(&conn, feed, "low", "Low");
+        let pending = add_article(&conn, feed, "pending", "Pending");
+        let failed = add_article(&conn, feed, "failed", "Failed");
+        conn.execute(
+            "UPDATE articles SET published_at = '2026-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+        for (id, score, status) in [
+            (high, 9.0, "high"),
+            (older, 5.0, "normal"),
+            (newer, 5.0, "normal"),
+            (low, 1.0, "low"),
+            (failed, 10.0, "failed"),
+        ] {
+            conn.execute("INSERT INTO article_triage(article_id, status, base_score, final_score) VALUES (?1, ?2, 6, ?3)",rusqlite::params![id,status,score]).unwrap();
+        }
+        let query = ArticleQuery::Feed(feed);
+        for (sort, expected) in [
+            (
+                ArticleSort::TriageDesc,
+                vec![high, newer, older, failed, pending],
+            ),
+            (
+                ArticleSort::TriageAsc,
+                vec![newer, older, high, failed, pending],
+            ),
+        ] {
+            let mut ids = Vec::new();
+            for offset in [0, 2, 4] {
+                let page = db::list_articles_with_triage(
+                    &conn,
+                    &query,
+                    false,
+                    None,
+                    sort,
+                    2,
+                    offset,
+                    TriageFilter::All,
+                )
+                .unwrap();
+                ids.extend(page.iter().map(|a| a.id));
+            }
+            assert_eq!(ids, expected);
+            for (index, id) in ids.into_iter().enumerate() {
+                assert_eq!(
+                    db::article_index(&conn, &query, false, sort, id, Some(TriageFilter::All))
+                        .unwrap(),
+                    Some(index as i64)
+                );
+            }
+            assert_eq!(
+                db::article_index(&conn, &query, false, sort, low, Some(TriageFilter::All))
+                    .unwrap(),
+                None
+            );
+        }
+        db::set_read(&conn, high, true).unwrap();
+        assert_eq!(
+            db::article_index(
+                &conn,
+                &query,
+                true,
+                ArticleSort::TriageDesc,
+                newer,
+                Some(TriageFilter::All)
+            )
+            .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            db::article_index(
+                &conn,
+                &query,
+                true,
+                ArticleSort::TriageAsc,
+                low,
+                Some(TriageFilter::Low)
+            )
+            .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn article_index_matches_the_visible_triage_filter() {
         let conn = test_conn();
         let feed = db::insert_feed(
@@ -1619,7 +1719,7 @@ mod tests {
                 &conn,
                 &ArticleQuery::All,
                 false,
-                false,
+                ArticleSort::Newest,
                 low,
                 Some(TriageFilter::All)
             )
@@ -1631,7 +1731,7 @@ mod tests {
                 &conn,
                 &ArticleQuery::All,
                 false,
-                false,
+                ArticleSort::Newest,
                 high,
                 Some(TriageFilter::All)
             )
@@ -1644,7 +1744,7 @@ mod tests {
                 &conn,
                 &ArticleQuery::All,
                 false,
-                false,
+                ArticleSort::Newest,
                 low,
                 Some(TriageFilter::Low)
             )

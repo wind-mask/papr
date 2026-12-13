@@ -1454,7 +1454,7 @@ pub fn list_articles(
     };
     let seed: HashSet<String> = topic.seed_tags.into_iter().collect();
     let briefed = db::briefed_article_ids(&tx)?;
-    let matches = db::topic_match_rows(&tx, topic_id)?;
+    let matches = db::topic_match_rows(&tx, topic_id, sort_by)?;
 
     let is_weak = |m: &db::TopicMatchRow| m.match_source == "vector" && m.match_score < WEAK_SCORE;
 
@@ -1485,7 +1485,7 @@ pub fn list_articles(
 
     let evidence = evidence_filter.trim();
     let briefing = briefing_filter.trim();
-    let mut filtered: Vec<&db::TopicMatchRow> = matches
+    let filtered: Vec<&db::TopicMatchRow> = matches
         .iter()
         .filter(|m| {
             let ev_ok = match evidence {
@@ -1503,22 +1503,6 @@ pub fn list_articles(
         })
         .collect();
     let total_filtered = filtered.len() as i64;
-
-    if sort_by == "newest" {
-        filtered.sort_by(|a, b| {
-            b.sort_time
-                .cmp(&a.sort_time)
-                .then(b.article_id.cmp(&a.article_id))
-        });
-    } else {
-        filtered.sort_by(|a, b| {
-            b.match_score
-                .partial_cmp(&a.match_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(b.sort_time.cmp(&a.sort_time))
-                .then(b.article_id.cmp(&a.article_id))
-        });
-    }
 
     let page: Vec<&db::TopicMatchRow> = filtered
         .into_iter()
@@ -1665,6 +1649,32 @@ mod tests {
             params![topic, id, score, source],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn topic_triage_order_is_distinct_from_match_strength() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.6);
+        let strong = seed_article(&conn, "strong", "Closest", 1);
+        let best = seed_article(&conn, "best", "Best", 1);
+        let pending = seed_article(&conn, "pending", "Pending", 0);
+        match_article(&conn, topic, strong, 0.95, "tag");
+        match_article(&conn, topic, best, 0.8, "tag");
+        match_article(&conn, topic, pending, 0.9, "tag");
+        conn.execute(
+            "INSERT INTO article_triage(article_id, status, final_score)
+             VALUES (?1, 'normal', 5.5), (?2, 'high', 8.5)",
+            params![strong, best],
+        ).unwrap();
+        let page = |sort, offset| {
+            list_articles(&conn, topic, "all", "all", sort, 1, offset)
+                .unwrap().items[0].article.id
+        };
+        assert_eq!(page("score", 0), strong);
+        assert_eq!(page("triageDesc", 0), best);
+        assert_eq!(page("triageAsc", 0), strong);
+        assert_eq!(page("triageAsc", 2), pending);
+        assert_eq!(page("triageDesc", 2), pending);
     }
 
     #[test]

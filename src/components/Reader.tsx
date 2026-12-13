@@ -283,7 +283,7 @@ export default function Reader({ onToast }: Props) {
   // fields drive the list's own rendering (ArticleList / readCurrentItems).
   const query = useUi((s) => s.query);
   const unreadOnly = useUi((s) => s.unreadOnly);
-  const sortOldest = useUi((s) => s.sortOldest);
+  const articleSort = useUi((s) => s.articleSort);
   const triageFilter = useUi((s) => s.triageFilter);
   const importanceOrder = useUi((s) => s.importanceOrder);
   const setImportanceOrder = useUi((s) => s.setImportanceOrder);
@@ -1484,7 +1484,7 @@ export default function Reader({ onToast }: Props) {
   // Both act on the timeline currently selected in the sidebar; they only
   // make sense with an explicit list context, which every query kind here is
   // (all / unread / starred / readLater / feed / folder / tag).
-  const listKey = currentListKey(query, unreadOnly, sortOldest, triageFilter);
+  const listKey = currentListKey(query, unreadOnly, articleSort, triageFilter);
   // The topic sub-views own their own query and sort, and neither re-reads
   // importanceOrder — offering the action there would spend a model call and
   // then leave the order unchanged, so the entry is hidden.
@@ -1544,7 +1544,7 @@ export default function Reader({ onToast }: Props) {
         .sort((x, y) => y.score - x.score || x.i - y.i)
         .map((e) => e.id);
       setImportanceOrder({
-        key: currentListKey(st.query, st.unreadOnly, st.sortOldest, st.triageFilter),
+        key: currentListKey(st.query, st.unreadOnly, st.articleSort, st.triageFilter),
         ids: ranked,
       });
     } catch (e) {

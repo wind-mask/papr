@@ -23,7 +23,7 @@ import { isMac, modCombo } from "../lib/platform";
 import { reportError, toast } from "../toast";
 import { clampToViewport } from "../lib/viewport";
 import { isComposingKey } from "../lib/ime";
-import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
+import type { ArticleSort, ArticleSummary, Feed, Topic, TriageFilter } from "../types";
 import TopicTimelineView from "./TopicTimelineView";
 import TopicDetailList from "./TopicDetailList";
 import TopicEditorDialog from "./TopicEditorDialog";
@@ -34,6 +34,7 @@ import { emptyTriageMessage } from "../lib/triageMessage";
 import { TriageStats } from "./TriageStats";
 import { useTriageRun } from "../hooks/useTriageRun";
 import ConfirmDialog from "./ConfirmDialog";
+import ArticleSortOptions from "./ArticleSortOptions";
 import TriageBadge from "./TriageBadge";
 import TriageDrawer from "./TriageDrawer";
 import { listen } from "@tauri-apps/api/event";
@@ -66,8 +67,8 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
   const queryLabel = useUi((s) => s.queryLabel);
   const unreadOnly = useUi((s) => s.unreadOnly);
   const toggleUnreadOnly = useUi((s) => s.toggleUnreadOnly);
-  const sortOldest = useUi((s) => s.sortOldest);
-  const toggleSort = useUi((s) => s.toggleSort);
+  const articleSort = useUi((s) => s.articleSort);
+  const setArticleSort = useUi((s) => s.setArticleSort);
   const listAnchor = useUi((s) => s.listAnchor);
   const viewMode = useUi((s) => s.viewMode);
   const density = useUi((s) => s.density);
@@ -164,14 +165,14 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
   // Opening a deep article from search anchors here so the list loads only that
   // article's page; the user can then page newer (up) or older (down) from it.
   const browse = useInfiniteQuery({
-    queryKey: ["articles", query, unreadOnly, sortOldest, listAnchor, triageFilter],
+    queryKey: ["articles", query, unreadOnly, articleSort, listAnchor, triageFilter],
     initialPageParam: listAnchor,
     queryFn: ({ pageParam }) =>
       api.listArticles(
         query,
         unreadOnly,
         null,
-        sortOldest,
+        articleSort,
         PAGE,
         pageParam as number,
         triageFilter,
@@ -256,12 +257,12 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
     const flat = dedupeById(browse.data?.pages.flat() ?? []);
     if (
       importanceOrder &&
-      importanceOrder.key === currentListKey(query, unreadOnly, sortOldest, triageFilter)
+      importanceOrder.key === currentListKey(query, unreadOnly, articleSort, triageFilter)
     ) {
       return applyIdOrder(flat, importanceOrder.ids);
     }
     return flat;
-  }, [browse.data, importanceOrder, query, unreadOnly, sortOldest, triageFilter]);
+  }, [browse.data, importanceOrder, query, unreadOnly, articleSort, triageFilter]);
   // Global row offset of `items[0]` — the param of the earliest loaded page
   // (which can sit below the anchor once the user pages upward). Global index
   // of `items[k]` is `baseOffset + k`, the bridge between the virtual list's
@@ -473,7 +474,7 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
   const prevBaseRef = useRef(baseOffset);
   const listSigRef = useRef("");
   useLayoutEffect(() => {
-    const sig = `${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${listAnchor}`;
+    const sig = `${JSON.stringify(query)}|${unreadOnly}|${articleSort}|${listAnchor}`;
     const prev = prevBaseRef.current;
     prevBaseRef.current = baseOffset;
     if (sig !== listSigRef.current) {
@@ -520,7 +521,7 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
     }
     // `items` is read for the anchor lookup; it changes whenever `browse.data`
     // does, so a landing prepend always sees the freshly recomputed order.
-  }, [baseOffset, items, query, unreadOnly, sortOldest, listAnchor, rowEstimate]);
+  }, [baseOffset, items, query, unreadOnly, articleSort, listAnchor, rowEstimate]);
 
   // The article we're keeping in view. A one-shot scroll lands on *estimated*
   // row heights when the list hasn't measured yet — fatal for long rows (an
@@ -604,7 +605,7 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
     // article below the loaded window — a recent one is already in view.
     // Bind the lookup cache to the full list context, not just the article id:
     // switching `all` → `low` must retry a lookup that previously returned null.
-    const lookupKey = `${selectedId}|${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${triageFilter}`;
+    const lookupKey = `${selectedId}|${JSON.stringify(query)}|${unreadOnly}|${articleSort}|${triageFilter}`;
     if (lookupRef.current === lookupKey) return;
     if (unreadOnly) {
       toggleUnreadOnly();
@@ -613,14 +614,15 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
     lookupRef.current = lookupKey;
     const target = selectedId;
     api
-      .articleIndex(query, false, sortOldest, target, triageFilter)
+      .articleIndex(query, false, articleSort, target, triageFilter)
       .then((rank) => {
-        if (useUi.getState().selectedArticleId !== target) return;
+        const state = useUi.getState();
+        if (state.selectedArticleId !== target || state.articleSort !== articleSort) return;
         if (rank != null) setLocate({ id: target, rank });
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, items, readerBackStackLen, query, unreadOnly, sortOldest, triageFilter, topicId]);
+  }, [selectedId, items, readerBackStackLen, query, unreadOnly, articleSort, triageFilter, topicId]);
 
   // Drive the located article into view. If it's outside the loaded window,
   // jump the paging anchor to its page so the list reloads *only* there (rather
@@ -648,7 +650,7 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
   useEffect(() => {
     lookupRef.current = null;
     setLocate(null);
-  }, [query, unreadOnly, sortOldest]);
+  }, [query, unreadOnly, articleSort]);
 
   // Drain a background-refresh backlog (see `pendingListRefresh` in the store
   // and the listeners in App.tsx). While the user stays parked on one list the
@@ -660,13 +662,13 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
   // against StrictMode's double effect run consuming it twice.
   const listKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    const sig = `${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${listAnchor}`;
+    const sig = `${JSON.stringify(query)}|${unreadOnly}|${articleSort}|${listAnchor}`;
     if (listKeyRef.current === sig) return;
     listKeyRef.current = sig;
     if (useUi.getState().consumePendingListRefresh()) {
       qc.invalidateQueries({ queryKey: ["articles"] });
     }
-  }, [query, unreadOnly, sortOldest, listAnchor, qc]);
+  }, [query, unreadOnly, articleSort, listAnchor, qc]);
 
   useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
 
@@ -678,7 +680,7 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
   useEffect(() => {
     window.clearTimeout(hoverTimer.current);
     setHover(null);
-  }, [query, unreadOnly, sortOldest]);
+  }, [query, unreadOnly, articleSort]);
 
   // Jump back to the top of the list whenever the sidebar selection changes.
   // The scroll container stays mounted across the query swap, so without this
@@ -1064,17 +1066,20 @@ function ArticleListContent({ onToast, triageRun }: Props & { triageRun: ReturnT
             <div className="list-toolbar-actions">
               {!topicDetailMode && (
                 <>
-                  <button
-                    type="button"
-                    className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
-                    onClick={toggleSort}
-                    title={`${t("articleList.sort")} · ${
-                      sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")
-                    }`}
+                  <select
+                    className="s-select article-sort-select"
                     aria-label={t("articleList.sort")}
+                    title={t("articleList.sort")}
+                    value={articleSort}
+                    onChange={(event) => {
+                      setReveal(null);
+                      setLocate(null);
+                      setArticleSort(event.target.value as ArticleSort);
+                      virt.scrollToOffset(0);
+                    }}
                   >
-                    <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
-                  </button>
+                    <ArticleSortOptions />
+                  </select>
                   <button
                     type="button"
                     className={`list-meta-btn ${unreadOnly ? "on" : ""}`}

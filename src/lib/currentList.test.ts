@@ -33,9 +33,12 @@ import {
   currentListKey,
   dedupeById,
   nextBrowseOffset,
+  readCurrentItems,
   scrollCompensation,
 } from "./currentList";
 import type { ArticleQuery } from "../types";
+import { QueryClient } from "@tanstack/react-query";
+import { useUi } from "../store";
 
 const row = (id: number) => ({ id, title: `row ${id}` });
 
@@ -162,18 +165,38 @@ describe("applyIdOrder (importance ordering)", () => {
 describe("currentListKey (list-context signature)", () => {
   const feed: ArticleQuery = { kind: "feed", value: 5 };
 
+  it("keeps keyboard navigation on the chosen score order across cached pages", () => {
+    const qc = new QueryClient();
+    const before = useUi.getState();
+    try {
+      useUi.setState({ query: feed, unreadOnly: true, listAnchor: 60, triageFilter: "all" });
+      for (const [sort, ids] of [["triageDesc", [8, 3]], ["triageAsc", [3, 8]]] as const) {
+        qc.setQueryData(["articles", feed, true, sort, 0, "all"], {
+          pages: [[row(ids[0])], [row(ids[1])]],
+        });
+        useUi.getState().setArticleSort(sort);
+        expect(readCurrentItems(qc).map((article) => article.id)).toEqual(ids);
+      }
+    } finally {
+      useUi.setState(before);
+      qc.clear();
+    }
+  });
+
   it("is stable for identical arguments", () => {
-    expect(currentListKey(feed, true, false, "all")).toBe(
-      currentListKey(feed, true, false, "all"),
+    expect(currentListKey(feed, true, "newest", "all")).toBe(
+      currentListKey(feed, true, "newest", "all"),
     );
   });
 
   it("distinguishes query, unread filter and sort order", () => {
-    const base = currentListKey(feed, true, false, "all");
-    expect(currentListKey({ kind: "feed", value: 6 }, true, false, "all")).not.toBe(base);
-    expect(currentListKey(feed, false, false, "all")).not.toBe(base);
-    expect(currentListKey(feed, true, true, "all")).not.toBe(base);
-    expect(currentListKey(feed, true, false, "pick")).not.toBe(base);
+    const base = currentListKey(feed, true, "newest", "all");
+    expect(currentListKey({ kind: "feed", value: 6 }, true, "newest", "all")).not.toBe(base);
+    expect(currentListKey(feed, false, "newest", "all")).not.toBe(base);
+    expect(currentListKey(feed, true, "oldest", "all")).not.toBe(base);
+    expect(new Set([base, currentListKey(feed, true, "triageDesc", "all"),
+      currentListKey(feed, true, "triageAsc", "all")]).size).toBe(3);
+    expect(currentListKey(feed, true, "newest", "pick")).not.toBe(base);
   });
 });
 

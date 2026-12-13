@@ -1370,7 +1370,7 @@ pub async fn list_articles(
     query: ArticleQuery,
     unread_only: bool,
     search: Option<String>,
-    oldest_first: bool,
+    sort: ArticleSort,
     limit: i64,
     offset: i64,
     triage_filter: Option<TriageFilter>,
@@ -1381,7 +1381,7 @@ pub async fn list_articles(
         &query,
         unread_only,
         search.as_deref(),
-        oldest_first,
+        sort,
         limit,
         offset,
         triage_filter.unwrap_or_default(),
@@ -1397,7 +1397,7 @@ pub async fn article_index(
     state: State<'_, AppState>,
     query: ArticleQuery,
     unread_only: bool,
-    oldest_first: bool,
+    sort: ArticleSort,
     article_id: i64,
     triage_filter: Option<TriageFilter>,
 ) -> AppResult<Option<i64>> {
@@ -1406,7 +1406,7 @@ pub async fn article_index(
         &conn,
         &query,
         unread_only,
-        oldest_first,
+        sort,
         article_id,
         triage_filter,
     )
@@ -3792,7 +3792,7 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     // recent-articles tool (which lists real feeds) would miss
                     // them and show every other article instead.
                     if let Ok(hits) =
-                        db::list_articles_with_triage(conn, &ArticleQuery::AiDedup, false, None, false, 10, 0, TriageFilter::All)
+                        db::list_articles_with_triage(conn, &ArticleQuery::AiDedup, false, None, ArticleSort::Newest, 10, 0, TriageFilter::All)
                     {
                         for h in hits {
                             out.push_str(&format!(
@@ -6741,7 +6741,7 @@ pub async fn triage_list_low_review(
         &query,
         unread_only,
         None,
-        false,
+        ArticleSort::Newest,
         limit.unwrap_or(100).clamp(1, 500),
         0,
         TriageFilter::Low,

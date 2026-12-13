@@ -28,6 +28,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     getVirtualItems: () =>
       Array.from({ length: count }, (_, i) => ({ key: i, index: i, start: i * 112 })),
     getTotalSize: () => count * 112,
+    scrollToOffset: vi.fn(),
     measureElement: () => {},
   }),
 }));
@@ -189,7 +190,12 @@ describe("TopicDetailList", () => {
     expect(getByText("Missed tag hit")).toBeTruthy();
     expect(queryByText("Briefed tag hit")).toBeNull();
 
-    fireEvent.click(getByText("Best match"));
+    const sort = getByRole("combobox");
+    fireEvent.change(sort, { target: { value: "triageDesc" } });
+    await waitFor(() =>
+      expect(h.list).toHaveBeenLastCalledWith(7, "tag", "not_in_briefing", "triageDesc", 60, 0),
+    );
+    fireEvent.change(sort, { target: { value: "newest" } });
     await waitFor(() =>
       expect(h.list).toHaveBeenLastCalledWith(7, "tag", "not_in_briefing", "newest", 60, 0),
     );

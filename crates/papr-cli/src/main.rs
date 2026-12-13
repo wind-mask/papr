@@ -15,7 +15,7 @@ use papr_core::triage;
 use papr_core::db;
 use papr_core::embeddings::{self, EmbeddingManager, EmbeddingSettings};
 use papr_core::ingestion::{fetch, parse, refresh};
-use papr_core::models::{ArticleQuery, RuleCondition, RuleRewrite, TriageFilter};
+use papr_core::models::{ArticleQuery, ArticleSort, RuleCondition, RuleRewrite, TriageFilter};
 use papr_core::search::{self, SearchMode};
 use papr_core::sync;
 use papr_core::topics;
@@ -811,14 +811,14 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
     // query exactly like `cmd_list`.
     let has_triage = table_exists(&conn, "article_triage");
     let visible_unread = if has_triage {
-        db::list_articles_with_triage(&conn, &ArticleQuery::All, true, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
+        db::list_articles_with_triage(&conn, &ArticleQuery::All, true, None, ArticleSort::Newest, 10, 0, TriageFilter::All).map_err(db_err)?
     } else {
         db::list_articles(&conn, &ArticleQuery::All, true, None, false, 10, 0).map_err(db_err)?
     };
     let inbox_clear = unread == 0;
     let recent = if inbox_clear {
         if has_triage {
-            db::list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
+            db::list_articles_with_triage(&conn, &ArticleQuery::All, false, None, ArticleSort::Newest, 10, 0, TriageFilter::All).map_err(db_err)?
         } else {
             db::list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0).map_err(db_err)?
         }
@@ -955,7 +955,7 @@ fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
             &query,
             unread_only,
             None,
-            false,
+            ArticleSort::Newest,
             limit,
             offset,
             triage_filter,

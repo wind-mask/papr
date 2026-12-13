@@ -5197,7 +5197,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
    drawer, the reader rescue banner and the settings profile chips. Every
    colour comes from the theme variables so all six palettes adapt. */
 
-.triage-filter-select {
+.article-sort-select, .triage-filter-select {
   flex: none;
   height: 24px;
   padding: 0 18px 0 8px;
@@ -5205,7 +5205,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background-position: calc(100% - 11px) 50%, calc(100% - 7px) 50%;
   background-size: 3.5px 3.5px;
 }
-.triage-filter-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.article-sort-select:focus-visible, .triage-filter-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .triage-controls { display: inline-flex; align-items: center; }
 .list-toolbar-actions .triage-controls button:last-child { width: 16px; }
@@ -5824,20 +5824,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   border-bottom: 1px solid var(--hair);
 }
 .topic-filter-bar .s-seg button { padding: 4px 8px; font-size: 11.5px; }
-.topic-sort-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-  border: 0;
-  background: transparent;
-  font-family: inherit;
-  font-size: 11.5px;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 4px 2px;
-}
-.topic-sort-toggle:hover { color: var(--ink-2); }
+.topic-sort-select { margin-left: auto; }
 .topic-evidence-row {
   display: flex;
   flex-wrap: wrap;

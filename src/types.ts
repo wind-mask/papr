@@ -408,6 +408,8 @@ export interface Highlight {
   createdAt: string;
 }
 
+export type ArticleSort = "newest" | "oldest" | "triageDesc" | "triageAsc";
+
 /** The list filter pill. `all` folds low-score rows into the drawer. */
 export type TriageFilter = "all" | "pick" | "untriaged" | "low";
 
@@ -847,7 +849,7 @@ export interface TopicArticlePage {
 
 export type TopicEvidenceFilter = "all" | "tag" | "weak" | "unread";
 export type TopicBriefingFilter = "all" | "in_briefing" | "not_in_briefing";
-export type TopicArticleSort = "score" | "newest";
+export type TopicArticleSort = "score" | ArticleSort;
 
 export interface TopicPreviewResult {
   totalMatches: number;

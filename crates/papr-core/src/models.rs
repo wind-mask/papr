@@ -808,6 +808,17 @@ pub struct AiRoutingConfigDto {
 
 // ─────────────────────────── AI triage (PR-03) ───────────────────────────
 
+/// Global ordering applied before paging the article list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ArticleSort {
+    #[default]
+    Newest,
+    Oldest,
+    TriageDesc,
+    TriageAsc,
+}
+
 /// Which slice of the article list a view is showing, mirroring the frontend
 /// filter pills. `All` folds `low` rows into the bottom review drawer; the
 /// other three are explicit filters. Every starred / read-later / AI-dedup

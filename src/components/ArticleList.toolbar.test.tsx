@@ -67,7 +67,7 @@ beforeEach(async () => {
     query: { kind: "all" },
     queryLabel: "All",
     unreadOnly: false,
-    sortOldest: false,
+    articleSort: "newest",
     triageFilter: "all",
     listAnchor: 0,
     selectedArticleId: null,
@@ -107,7 +107,11 @@ describe("ArticleList toolbar controls", () => {
     const toolbar = container.querySelector(".list-toolbar");
     const toolbarActions = toolbar?.querySelector(".list-toolbar-actions");
     expect(toolbarActions).toBeTruthy();
-    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(5);
+    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(4);
+    const sort = toolbarActions!.querySelector<HTMLSelectElement>(".article-sort-select")!;
+    expect(Array.from(sort.options, option => option.value)).toEqual([
+      "newest", "oldest", "triageDesc", "triageAsc",
+    ]);
     expect(toolbarActions!.querySelectorAll(".triage-controls button")).toHaveLength(2);
     expect(toggle.closest(".list-toolbar")).toBe(toolbar);
     expect(dedupBtn!.closest(".list-toolbar")).toBe(toolbar);
@@ -131,6 +135,24 @@ describe("ArticleList toolbar controls", () => {
       expect(h.setSetting).toHaveBeenCalledWith("list_translate_mode", "off");
       expect(toggle.getAttribute("aria-pressed")).toBe("false");
     });
+  });
+
+  it("orders the full folder by final score and clears a previous page and importance order", async () => {
+    const query = { kind: "folder", value: 23 } as const;
+    act(() => useUi.setState({
+      query, unreadOnly: true, listAnchor: 120, triageFilter: "pick",
+      importanceOrder: { key: "old", ids: [9, 8] },
+    }));
+    const view = renderToolbar();
+    const sort = await view.findByRole("combobox", { name: i18n.t("articleList.sort") });
+    for (const value of ["triageDesc", "triageAsc", "oldest", "newest"]) {
+      fireEvent.change(sort, { target: { value } });
+      await waitFor(() => expect(h.listArticles).toHaveBeenLastCalledWith(
+        query, true, null, value, 60, 0, "pick",
+      ));
+      expect(useUi.getState().importanceOrder).toBeNull();
+      expect(useUi.getState().listAnchor).toBe(0);
+    }
   });
 
   it("shows all reading states in the current folder and explains hidden pending rows", async () => {

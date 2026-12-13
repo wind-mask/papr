@@ -2630,11 +2630,16 @@ fn article_filter(query: &ArticleQuery, unread_only: bool) -> (Vec<String>, Vec<
 /// The non-search ORDER BY clause shared by `list_articles` and
 /// `article_index`. See `list_articles` for why the effective date is wrapped
 /// in `datetime(COALESCE(...))`.
-fn article_order(oldest_first: bool) -> &'static str {
-    if oldest_first {
-        "datetime(COALESCE(a.published_at, a.fetched_at)) ASC, a.id ASC"
-    } else {
-        "datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC"
+fn article_order(sort: ArticleSort) -> &'static str {
+    // Unscored and failed articles always come last. The stable date and ID
+    // tie-breakers are essential when many articles have identical scores.
+    match sort {
+        ArticleSort::Newest => "datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC",
+        ArticleSort::Oldest => "datetime(COALESCE(a.published_at, a.fetched_at)) ASC, a.id ASC",
+        ArticleSort::TriageDesc => "CASE WHEN t.status != 'failed' THEN t.final_score END DESC NULLS LAST,
+            datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC",
+        ArticleSort::TriageAsc => "CASE WHEN t.status != 'failed' THEN t.final_score END ASC NULLS LAST,
+            datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC",
     }
 }
 
@@ -2647,7 +2652,7 @@ pub fn article_index(
     conn: &Connection,
     query: &ArticleQuery,
     unread_only: bool,
-    oldest_first: bool,
+    sort: ArticleSort,
     article_id: i64,
     triage_filter: Option<TriageFilter>,
 ) -> AppResult<Option<i64>> {
@@ -2665,7 +2670,7 @@ pub fn article_index(
              LEFT JOIN article_triage t ON t.article_id = a.id
              WHERE {where_sql}
          ) WHERE aid = ?",
-        order = article_order(oldest_first),
+        order = article_order(sort),
         where_sql = where_clauses.join(" AND "),
     );
     binds.push(Value::Integer(article_id));
@@ -2712,7 +2717,8 @@ pub fn list_articles(
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<ArticleSummary>> {
-    list_articles_impl(conn, query, unread_only, search, oldest_first, limit, offset, None)
+    let sort = if oldest_first { ArticleSort::Oldest } else { ArticleSort::Newest };
+    list_articles_impl(conn, query, unread_only, search, sort, limit, offset, None)
 }
 
 /// Triage-aware list for the desktop app and CLI: `All` folds `low` rows into
@@ -2722,7 +2728,7 @@ pub fn list_articles_with_triage(
     query: &ArticleQuery,
     unread_only: bool,
     search: Option<&str>,
-    oldest_first: bool,
+    sort: ArticleSort,
     limit: i64,
     offset: i64,
     triage_filter: TriageFilter,
@@ -2732,7 +2738,7 @@ pub fn list_articles_with_triage(
         query,
         unread_only,
         search,
-        oldest_first,
+        sort,
         limit,
         offset,
         Some(triage_filter),
@@ -2788,7 +2794,7 @@ fn list_articles_impl(
     query: &ArticleQuery,
     unread_only: bool,
     search: Option<&str>,
-    oldest_first: bool,
+    sort: ArticleSort,
     limit: i64,
     offset: i64,
     triage_filter: Option<TriageFilter>,
@@ -2840,7 +2846,7 @@ fn list_articles_impl(
         sql.push_str(" ORDER BY fts.rank ");
     } else {
         sql.push_str(" ORDER BY ");
-        sql.push_str(article_order(oldest_first));
+        sql.push_str(article_order(sort));
         sql.push(' ');
     }
     sql.push_str("LIMIT ? OFFSET ?");
@@ -7736,27 +7742,37 @@ pub struct TopicMatchRow {
     pub matched_tag: Option<String>,
     pub is_milestone: bool,
     pub is_read: bool,
-    /// `datetime(COALESCE(published_at, fetched_at))` — the list's sort key.
-    /// Normalized on purpose: feed dates arrive as `…T…Z` while `fetched_at`
-    /// is `… …`, and as raw text `T` sorts after the hour.
-    pub sort_time: String,
 }
 
 /// Every article matched to a topic (seed/vector) or pinned as a milestone.
-pub fn topic_match_rows(conn: &Connection, topic_id: i64) -> AppResult<Vec<TopicMatchRow>> {
-    let mut stmt = conn.prepare(
+pub fn topic_match_rows(
+    conn: &Connection,
+    topic_id: i64,
+    sort_by: &str,
+) -> AppResult<Vec<TopicMatchRow>> {
+    // Topic relevance ("score") is independent of an article's triage score.
+    let order = match sort_by {
+        "newest" => article_order(ArticleSort::Newest),
+        "oldest" => article_order(ArticleSort::Oldest),
+        "triageDesc" => article_order(ArticleSort::TriageDesc),
+        "triageAsc" => article_order(ArticleSort::TriageAsc),
+        _ => "COALESCE(ta.match_score, 0.0) DESC,
+              datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC",
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT a.id,
                 COALESCE(ta.match_score, 0.0),
                 COALESCE(ta.match_source, 'milestone'),
                 ta.matched_tag,
                 CASE WHEN m.id IS NULL THEN 0 ELSE 1 END,
-                a.is_read,
-                COALESCE(datetime(COALESCE(a.published_at, a.fetched_at)), '')
+                a.is_read
          FROM articles a
          LEFT JOIN topic_articles ta ON ta.topic_id = ?1 AND ta.article_id = a.id
          LEFT JOIN topic_milestones m ON m.topic_id = ?1 AND m.article_id = a.id
-         WHERE ta.article_id IS NOT NULL OR m.id IS NOT NULL",
-    )?;
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE ta.article_id IS NOT NULL OR m.id IS NOT NULL
+         ORDER BY {order}",
+    ))?;
     let rows = stmt
         .query_map(params![topic_id], |r| {
             Ok(TopicMatchRow {
@@ -7766,7 +7782,6 @@ pub fn topic_match_rows(conn: &Connection, topic_id: i64) -> AppResult<Vec<Topic
                 matched_tag: r.get(3)?,
                 is_milestone: r.get::<_, i64>(4)? != 0,
                 is_read: r.get(5)?,
-                sort_time: r.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -11736,12 +11751,12 @@ mod tests {
 
         // The list surfaces kind + source count, and the folder's unread count
         // includes the unread digest (its virtual feed is hidden elsewhere).
-        let all = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 50, 0, TriageFilter::All).unwrap();
+        let all = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, ArticleSort::Newest, 50, 0, TriageFilter::All).unwrap();
         let row = all.iter().find(|a| a.id == merged_id).unwrap();
         assert_eq!(row.article_kind, "ai_merged");
         assert_eq!(row.merged_source_count, 2);
         let unread_in_folder =
-            list_articles_with_triage(&conn, &ArticleQuery::Folder(folder), true, None, false, 50, 0, TriageFilter::All).unwrap();
+            list_articles_with_triage(&conn, &ArticleQuery::Folder(folder), true, None, ArticleSort::Newest, 50, 0, TriageFilter::All).unwrap();
         assert_eq!(unread_in_folder.len(), 1);
         assert_eq!(unread_in_folder[0].id, merged_id);
         let folders = list_folders(&conn).unwrap();
@@ -12585,7 +12600,7 @@ mod tests {
 
         // Newest-first: the dateless row (fetched 12:00) precedes the dated
         // row (published 10:00).
-        let newest = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 50, 0, TriageFilter::All).unwrap();
+        let newest = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, ArticleSort::Newest, 50, 0, TriageFilter::All).unwrap();
         let newest_guids: Vec<i64> = newest.iter().map(|a| a.id).collect();
         let dated_id: i64 = conn
             .query_row("SELECT id FROM articles WHERE guid = 'dated'", [], |r| {
@@ -12604,7 +12619,7 @@ mod tests {
         );
 
         // Oldest-first is the exact mirror.
-        let oldest = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, true, 50, 0, TriageFilter::All).unwrap();
+        let oldest = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, ArticleSort::Oldest, 50, 0, TriageFilter::All).unwrap();
         let oldest_guids: Vec<i64> = oldest.iter().map(|a| a.id).collect();
         assert_eq!(
             oldest_guids,

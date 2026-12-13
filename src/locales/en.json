@@ -162,6 +162,8 @@
     "sort": "Sort",
     "newestFirst": "Newest first",
     "oldestFirst": "Oldest first",
+    "triageDesc": "Highest triage score",
+    "triageAsc": "Lowest triage score",
     "translateMode": "List translation",
     "translateOff": "Show originals in the list",
     "translateOffShort": "Original",

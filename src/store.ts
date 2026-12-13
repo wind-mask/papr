@@ -5,7 +5,7 @@
 import { create } from "zustand";
 import i18n from "./i18n";
 import * as api from "./api";
-import type { AiBriefing, AiContextRef, ArticleQuery, ArticleSummary, BudgetStatus, SearchMode, TriageFilter } from "./types";
+import type { AiBriefing, AiContextRef, ArticleQuery, ArticleSort, ArticleSummary, BudgetStatus, SearchMode, TriageFilter } from "./types";
 
 /** Appearance is two independent axes: a colour `Palette` (the family — warm
  *  Paper, cool Frost, high-contrast) and a light/dark `Mode`. Their product is
@@ -190,8 +190,8 @@ interface UiState {
   selectedArticleId: number | null;
   /** Hide already-read articles in the list. */
   unreadOnly: boolean;
-  /** Sort the list oldest-first instead of newest-first. */
-  sortOldest: boolean;
+  /** Ordering for the full list, applied before paging. */
+  articleSort: ArticleSort;
   /** AI triage slice shown in the middle pane. `all` folds low rows into the
    *  review drawer; the other three are explicit filter pills. */
   triageFilter: TriageFilter;
@@ -318,7 +318,7 @@ interface UiState {
    *  later "back" can never open a deleted article. */
   removeBackStackEntries: (articleIds: number[]) => void;
   toggleUnreadOnly: () => void;
-  toggleSort: () => void;
+  setArticleSort: (sort: ArticleSort) => void;
   setListAnchor: (offset: number) => void;
   setTriageFilter: (filter: TriageFilter) => void;
 
@@ -469,7 +469,7 @@ export const useUi = create<UiState>((set, get) => ({
   queryLabel: i18n.t("smart.all"),
   selectedArticleId: null,
   unreadOnly: false,
-  sortOldest: false,
+  articleSort: "newest",
   triageFilter: "all",
   listAnchor: 0,
 
@@ -591,7 +591,7 @@ export const useUi = create<UiState>((set, get) => ({
     localStorage.setItem("topicViewMode", mode);
     set({ topicViewMode: mode });
   },
-  toggleSort: () => set((s) => ({ sortOldest: !s.sortOldest, listAnchor: 0 })),
+  setArticleSort: (articleSort) => set({ articleSort, listAnchor: 0, importanceOrder: null }),
   setListAnchor: (listAnchor) => set({ listAnchor }),
 
   setPalette: (palette) => { ls.set("palette", palette); mirrorAppearance(palette, get().mode); set({ palette }); },

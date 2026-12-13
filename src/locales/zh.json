@@ -162,6 +162,8 @@
     "sort": "排序",
     "newestFirst": "最新优先",
     "oldestFirst": "最旧优先",
+    "triageDesc": "分诊高分优先",
+    "triageAsc": "分诊低分优先",
     "translateMode": "列表翻译",
     "translateOff": "列表显示原文",
     "translateOffShort": "原文",

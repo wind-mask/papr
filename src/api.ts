@@ -13,6 +13,7 @@ import type {
   ArticleDetail,
   ArticlePreviewTranslation,
   ArticleQuery,
+  ArticleSort,
   ArticleSummary,
   DedupEvent,
   DiscoveryResult,
@@ -151,7 +152,7 @@ export const listArticles = (
   query: ArticleQuery,
   unreadOnly: boolean,
   search: string | null,
-  oldestFirst: boolean,
+  sort: ArticleSort,
   limit: number,
   offset: number,
   triageFilter: TriageFilter = "all",
@@ -160,7 +161,7 @@ export const listArticles = (
     query,
     unreadOnly,
     search,
-    oldestFirst,
+    sort,
     limit,
     offset,
     triageFilter,
@@ -245,14 +246,14 @@ export const embeddingRebuildIndex = () =>
 export const articleIndex = (
   query: ArticleQuery,
   unreadOnly: boolean,
-  oldestFirst: boolean,
+  sort: ArticleSort,
   articleId: number,
   triageFilter: TriageFilter = "all",
 ) =>
   invoke<number | null>("article_index", {
     query,
     unreadOnly,
-    oldestFirst,
+    sort,
     articleId,
     triageFilter,
   });

@@ -78,7 +78,7 @@ beforeEach(async () => {
     query: { kind: "all" },
     queryLabel: "All",
     unreadOnly: false,
-    sortOldest: false,
+    articleSort: "newest",
     listAnchor: 0,
     selectedArticleId: 12,
     viewMode: "list",
