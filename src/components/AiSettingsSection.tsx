@@ -26,6 +26,7 @@ import type {
   OllamaModelInfo,
 } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
+import TriagePreferencesPanel from "./TriagePreferencesPanel";
 
 const PROVIDERS: AiProvider[] = ["anthropic", "openai", "deepseek", "ollama"];
 
@@ -1348,7 +1349,8 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
   const [low, setLow] = useState(4.0);
   const [seeded, setSeeded] = useState(false);
   const [newTag, setNewTag] = useState("");
-  const [confirmReset, setConfirmReset] = useState(false);
+  const [signalWeight, setSignalWeight] = useState(1.5);
+  const [confirmReset, setConfirmReset] = useState<"learned" | "all" | null>(null);
 
   const settingsError = autoQ.isError || highQ.isError || lowQ.isError || limitQ.isError || imagesQ.isError;
   // Seed only after every query succeeds: `isFetched` is also true on error,
@@ -1399,7 +1401,7 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
 
   const addSignal = async (weight: number) => {
     const tag = newTag.trim();
-    if (!tag) return;
+    if (!tag || !Number.isFinite(weight) || Math.abs(weight) > 3) return;
     try {
       await api.triageUpsertInterestSignal(tag, weight);
       // Only clear the field if the user has not typed a new tag meanwhile;
@@ -1518,18 +1520,29 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
         />
       </Row>
 
+      <TriagePreferencesPanel onToast={onToast} refresh={refreshAfterProfile} />
       <h4 className="settings-subtitle">{t("triage.interestProfileHeading")}</h4>
+      <p className="settings-group-desc">{t("triage.weightHint")}</p>
       <div className="triage-signal-list">
         {(signalsQ.data ?? []).map((s) => (
           <span
             key={s.tagNorm}
             className={`triage-signal-chip ${s.weight < 0 ? "negative" : "positive"}`}
           >
-            #{s.tagDisplay} {s.weight >= 0 ? "+" : ""}
-            {s.weight.toFixed(1)}
             <button
               type="button"
-              aria-label={t("triage.removeSignal")}
+              title={t("triage.editSignal")}
+              onClick={() => {
+                setNewTag(s.tagDisplay);
+                setSignalWeight(s.weight);
+              }}
+            >
+              #{s.tagDisplay} {s.weight >= 0 ? "+" : ""}{s.weight.toFixed(2).replace(/0$/, "")}
+              {" · "}{t(s.source === "manual" ? "triage.manual" : "triage.learned")}
+            </button>
+            <button
+              type="button"
+              aria-label={t("triage.removeSignal") + " " + s.tagDisplay}
               onClick={() => {
                 void api
                   .triageDeleteInterestSignal(s.tagNorm)
@@ -1541,7 +1554,8 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
             </button>
           </span>
         ))}
-        {(signalsQ.data ?? []).length === 0 && (
+        {signalsQ.isError && <button type="button" className="s-btn" onClick={() => void signalsQ.refetch()}>{t("common.retry")}</button>}
+        {signalsQ.data?.length === 0 && (
           <span className="settings-group-desc">{t("triage.profileEmpty")}</span>
         )}
       </div>
@@ -1550,42 +1564,51 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           className="s-text-input"
           type="text"
           value={newTag}
+          maxLength={24}
+          aria-label={t("triage.addSignalPlaceholder")}
           placeholder={t("triage.addSignalPlaceholder")}
           onChange={(e) => setNewTag(e.target.value)}
           onKeyDown={(e) => {
             // Enter that confirms an IME candidate must not submit the tag.
             if (e.key === "Enter" && !isComposingKey(e.nativeEvent)) {
-              void addSignal(1.5);
+              void addSignal(signalWeight);
             }
           }}
           autoCorrect="off"
           autoCapitalize="off"
           spellCheck={false}
         />
-        <button type="button" className="s-btn" onClick={() => void addSignal(1.5)}>
-          {t("triage.addSignal")}
+        <input
+          className="s-text-input triage-weight"
+          type="number"
+          min={-3}
+          max={3}
+          step={0.1}
+          aria-label={t("triage.weight")}
+          value={Number.isFinite(signalWeight) ? signalWeight : ""}
+          onChange={(e) => setSignalWeight(e.currentTarget.valueAsNumber)}
+        />
+        <button type="button" className="s-btn" onClick={() => void addSignal(signalWeight)}
+          disabled={!newTag.trim() || !Number.isFinite(signalWeight) || Math.abs(signalWeight) > 3}>
+          {t("triage.saveSignal")}
         </button>
-        <button type="button" className="s-btn" onClick={() => void addSignal(-2.0)}>
-          {t("triage.blockSignal")}
+        <button type="button" className="s-btn ghost" onClick={() => setConfirmReset("learned")}>
+          {t("triage.clearLearned")}
         </button>
-        <button
-          type="button"
-          className="s-btn ghost"
-          onClick={() => setConfirmReset(true)}
-        >
+        <button type="button" className="s-btn ghost" onClick={() => setConfirmReset("all")}>
           {t("triage.resetProfile")}
         </button>
       </div>
       {confirmReset && (
         <ConfirmDialog
-          title={t("triage.resetProfile")}
-          message={t("triage.resetConfirm")}
-          confirmLabel={t("triage.resetProfile")}
-          onClose={() => setConfirmReset(false)}
+          title={t(confirmReset === "learned" ? "triage.clearLearned" : "triage.resetProfile")}
+          message={t(confirmReset === "learned" ? "triage.clearLearnedConfirm" : "triage.resetConfirm")}
+          confirmLabel={t("common.clear")}
+          onClose={() => setConfirmReset(null)}
           onConfirm={() => {
-            setConfirmReset(false);
+            setConfirmReset(null);
             void api
-              .triageClearInterestSignals()
+              .triageClearInterestSignals(confirmReset === "learned")
               .then(refreshAfterProfile)
               .catch(reportError);
           }}

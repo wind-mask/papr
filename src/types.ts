@@ -422,6 +422,29 @@ export interface ArticleTriageMeta {
   userRescued: boolean;
 }
 
+export interface TriagePreferences {
+  prompt: string;
+  folderPrompts: Record<string, string>;
+  semantic: boolean;
+  similarity: number;
+  aliases: string;
+  learnStars: boolean;
+  learnTags: boolean;
+  learnHighlights: boolean;
+  learnRescues: boolean;
+  learnDismissals: boolean;
+  useLearned: boolean;
+  halfLifeDays: number;
+  strength: number;
+}
+
+export interface TriagePreferencesView {
+  config: TriagePreferences;
+  defaultPrompt: string;
+  artPrompt: string;
+  localVectors: boolean;
+}
+
 export interface InterestSignal {
   tagNorm: string;
   tagDisplay: string;

@@ -11,6 +11,7 @@
 //! drawer the user controls.
 
 pub mod preferences;
+pub mod profile;
 use crate::error::AppResult;
 use crate::models::*;
 use crate::{ai, db};
@@ -235,26 +236,11 @@ pub fn compute_final_score(
     feed_bonus: f64,
     topic_bonus: f64,
 ) -> (f64, f64) {
-    let mut sum = 0.0;
-    let mut matched = 0usize;
-    for tag in tags {
-        let Some((norm, _)) = normalize_tag(tag) else {
-            continue;
-        };
-        let Some((weight, source, age_days)) = signals.get(&norm) else {
-            continue;
-        };
-        let decayed = if source == "manual" {
-            *weight
-        } else {
-            weight * 0.5_f64.powf(age_days / 60.0)
-        };
-        sum += decayed;
-        matched += 1;
-    }
-    let interest_delta = (sum / matched.max(1) as f64).clamp(-2.5, 2.5);
-    let final_score = round1((base_score + interest_delta + feed_bonus + topic_bonus).clamp(0.0, 10.0));
-    (interest_delta, final_score)
+    let keys: Vec<_> = tags
+        .iter()
+        .filter_map(|tag| normalize_tag(tag).map(|t| t.0))
+        .collect();
+    profile::weighted_score(base_score, &keys, signals, feed_bonus, topic_bonus, 1.0, 60)
 }
 
 /// The state machine from the PRD. A rescued article is pinned to `rescued`
@@ -453,7 +439,7 @@ pub fn apply_triage_results(
     high_th: f64,
     low_th: f64,
 ) -> AppResult<TriageBatchStats> {
-    let signals = db::interest_signal_map(conn)?;
+    let mut profile = profile::Profile::load(conn)?;
     let mut stats = TriageBatchStats::default();
     for article in expected {
         // The article may have been deleted (or its rowid reused) while the
@@ -486,13 +472,10 @@ pub fn apply_triage_results(
             .iter()
             .filter_map(|t| normalize_tag(t).map(|(n, _)| n))
             .collect();
-        let topic_bonus = crate::topics::pinned_topic_bonus_for_tags(
-            conn,
-            article.id,
-            &topic_tag_norms,
-        );
+        let topic_bonus =
+            crate::topics::pinned_topic_bonus_for_tags(conn, article.id, &topic_tag_norms);
         let (interest_delta, final_score) =
-            compute_final_score(item.base_score, &item.tags, &signals, feed_bonus, topic_bonus);
+            profile.score(conn, item.base_score, &item.tags, feed_bonus, topic_bonus)?;
         // A user rescue is sticky: never let a retry relabel it `low`.
         let rescued = db::article_triage_meta(conn, article.id)?
             .map(|m| m.user_rescued)
@@ -519,6 +502,9 @@ pub fn apply_triage_results(
             },
             &tags,
         )?;
+        if let Err(e) = profile::learn_article(conn, article.id, true, true) {
+            log::warn!("Could not update interests after triage: {e}");
+        }
         stats.done += 1;
         match status {
             "high" => stats.high += 1,
@@ -562,7 +548,7 @@ fn rescore_rows(
     bulk: bool,
 ) -> AppResult<usize> {
     let (high_th, low_th) = triage_thresholds(conn);
-    let signals = db::interest_signal_map(conn)?;
+    let mut profile = profile::Profile::load(conn)?;
     let pinned_topic_articles = if bulk {
         Some(db::pinned_topic_article_ids(
             conn,
@@ -604,7 +590,7 @@ fn rescore_rows(
             }
         };
         let (interest_delta, final_score) =
-            compute_final_score(base_score, &tags_display, &signals, bonus, topic_bonus);
+            profile.score(conn, base_score, &tags_display, bonus, topic_bonus)?;
         // A rescue lifted this row to the high threshold; recomputing must not
         // undo that floor just because the learned weight is small.
         let final_score = if rescued {
@@ -739,6 +725,113 @@ mod tests {
             .unwrap()
             .folder_prompts
             .contains_key(&child));
+    }
+
+    #[test]
+    fn semantic_interest_match_obeys_threshold_manual_priority_and_no_double_counting() {
+        let conn = test_conn();
+        db::upsert_manual_interest_signal(&conn, "二次元", "二次元", 2.0).unwrap();
+        db::upsert_manual_interest_signal(&conn, "ad", "ad", -1.0).unwrap();
+        db::bump_interest_signal(&conn, "anime", "anime", 0.6, "learned", -3., 3.).unwrap();
+        let score = |tags: &[&str]| {
+            profile::Profile::load(&conn)
+                .unwrap()
+                .score(
+                    &conn,
+                    5.,
+                    &tags.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    0.,
+                    0.,
+                )
+                .unwrap()
+                .1
+        };
+        assert_eq!(score(&["anime", "二次元", "アニメ", "ad"]), 5.5);
+        let mut prefs = preferences::Preferences::default();
+        prefs.semantic = false;
+        prefs.save(&conn).unwrap();
+        assert_eq!(score(&["anime"]), 5.6);
+        prefs.use_learned = false;
+        prefs.save(&conn).unwrap();
+        assert_eq!(score(&["anime"]), 5.);
+        prefs.semantic = true;
+        prefs.aliases = "二次元 = test, テスト".into();
+        prefs.save(&conn).unwrap();
+        assert_eq!(score(&["test"]), 7.);
+        prefs.aliases = "one = test\ntwo = TEST".into();
+        assert!(prefs.save(&conn).is_err());
+        let mut prefs = preferences::Preferences::load(&conn).unwrap();
+        if crate::embeddings::BUILTIN_SUPPORTED {
+            profile::cache_vectors(
+                &conn,
+                &["二次元".into(), "stylized".into(), "other".into()],
+                vec![vec![1., 0.], vec![0.95, 0.31], vec![0., 1.]],
+            )
+            .unwrap();
+            assert_eq!(score(&["stylized"]), 7.);
+            assert_eq!(score(&["other"]), 5.);
+            prefs.similarity = 0.98;
+            prefs.save(&conn).unwrap();
+            assert_eq!(score(&["stylized"]), 5.);
+        }
+        prefs.strength = 0.5;
+        prefs.save(&conn).unwrap();
+        assert_eq!(score(&["test"]), 6.);
+    }
+
+    #[test]
+    fn learning_switches_and_history_are_idempotent_even_when_star_predates_triage() {
+        let conn = test_conn();
+        let feed = db::insert_feed(
+            &conn,
+            "https://a.test",
+            None,
+            "Art",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let a = add_article(&conn, feed, "a", "A");
+        let label = db::create_tag(&conn, "Ink").unwrap();
+        db::set_starred(&conn, a, true).unwrap();
+        let mut prefs = preferences::Preferences {
+            learn_tags: false,
+            ..Default::default()
+        };
+        prefs.save(&conn).unwrap();
+        db::set_article_tag(&conn, a, label, true).unwrap();
+        let scores = HashMap::from([(a, parsed(5., "Drawing"))]);
+        apply_triage_results(&conn, &[input(a, "A")], &scores, "test", 7.5, 4.).unwrap();
+        assert_eq!(db::interest_signal_map(&conn).unwrap()["drawing"].0, 0.9);
+        assert!(!db::interest_signal_map(&conn).unwrap().contains_key("ink"));
+        db::set_starred(&conn, a, false).unwrap();
+        db::set_starred(&conn, a, true).unwrap();
+        assert_eq!(profile::learn_history(&conn).unwrap(), 0);
+        prefs.learn_tags = true;
+        prefs.save(&conn).unwrap();
+        assert_eq!(profile::learn_history(&conn).unwrap(), 1);
+        assert_eq!(profile::learn_history(&conn).unwrap(), 0);
+        let signals = db::interest_signal_map(&conn).unwrap();
+        assert_eq!(signals["drawing"].0, 1.5);
+        assert_eq!(signals["ink"].0, 0.6);
+        db::upsert_manual_interest_signal(&conn, "ink", "Ink", -2.).unwrap();
+        let b = add_article(&conn, feed, "b", "B");
+        db::set_article_tag(&conn, b, label, true).unwrap();
+        assert_eq!(db::interest_signal_map(&conn).unwrap()["ink"].0, -2.);
+        prefs.learn_stars = false;
+        prefs.learn_rescues = false;
+        prefs.learn_dismissals = false;
+        prefs.save(&conn).unwrap();
+        let c = add_article(&conn, feed, "c", "C");
+        let scores = HashMap::from([(c, parsed(1., "Sketch"))]);
+        apply_triage_results(&conn, &[input(c, "C")], &scores, "test", 7.5, 4.).unwrap();
+        db::set_starred(&conn, c, true).unwrap();
+        db::dismiss_low_triage_articles(&conn, &[c], false).unwrap();
+        db::rescue_article_triage(&conn, c, 7.5).unwrap();
+        assert!(!db::interest_signal_map(&conn)
+            .unwrap()
+            .contains_key("sketch"));
     }
 
     #[test]

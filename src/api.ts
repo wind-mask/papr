@@ -49,6 +49,8 @@ import type {
   InterestSignal,
   TagSuggestion,
   TriageRequest,
+  TriagePreferences,
+  TriagePreferencesView,
   TriageProgress,
   Topic,
   TopicHealthReport,
@@ -193,6 +195,13 @@ export const triageRescueArticle = (articleId: number) =>
 export const triageDismissLowBatch = (articleIds: number[]) =>
   invoke<number>("triage_dismiss_low_batch", { articleIds });
 
+export const triagePreferences = () =>
+  invoke<TriagePreferencesView>("triage_preferences");
+export const triageSavePreferences = (config: TriagePreferences) =>
+  invoke<void>("triage_save_preferences", { config });
+export const triageLearnHistory = () =>
+  invoke<number>("triage_learn_history");
+
 export const triageListInterestSignals = () =>
   invoke<InterestSignal[]>("triage_list_interest_signals");
 
@@ -202,8 +211,8 @@ export const triageUpsertInterestSignal = (tag: string, weight: number) =>
 export const triageDeleteInterestSignal = (tagNorm: string) =>
   invoke<void>("triage_delete_interest_signal", { tagNorm });
 
-export const triageClearInterestSignals = () =>
-  invoke<void>("triage_clear_interest_signals");
+export const triageClearInterestSignals = (learnedOnly = false) =>
+  invoke<void>("triage_clear_interest_signals", { learnedOnly });
 
 /** Hybrid / keyword / semantic search: returns article summaries with the leg
  *  that surfaced each hit, so ⌘K can label it. Empty query → empty list. */

@@ -2576,6 +2576,7 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 return ok_line("no pending articles to triage".into());
             }
             let mut queue = triage::TriageQueue::new(ids, true);
+            let tag_manager = EmbeddingManager::new(models_dir(), http_client()?);
             let client = http_client()?;
             let model = cfg.model().to_string();
             let mut done = 0usize;
@@ -2629,6 +2630,12 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 } else {
                     Default::default()
                 };
+                let tags: Vec<_> = parsed.values().flat_map(|item| item.tags.iter().cloned()).collect();
+                let missing = triage::profile::missing_vectors(&conn, Some(&tags)).map_err(db_err)?;
+                for chunk in missing.chunks(32) {
+                    let Ok(vectors) = triage::profile::embed_tags(&tag_manager, chunk).await else { break };
+                    triage::profile::cache_vectors(&conn, chunk, vectors).map_err(db_err)?;
+                }
                 // Read thresholds at commit time: the user may have changed
                 // them while this batch was in flight.
                 let (high_th, low_th) = triage::triage_thresholds(&conn);

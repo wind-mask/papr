@@ -5464,7 +5464,39 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font: 600 12px var(--mono);
   color: var(--ink);
 }
-.triage-signal-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.triage-preferences {
+  min-width: 0;
+  padding: 0 0 8px;
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid var(--hair);
+}
+.triage-preferences hr { margin: 12px 0; border: 0; border-bottom: 1px solid var(--hair); }
+.triage-prompt-heading, .triage-option, .triage-option-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.triage-prompt-heading { justify-content: space-between; margin: 16px 0 8px; }
+.triage-prompt-heading .settings-subtitle { margin: 0; }
+.triage-prompt-heading select { max-width: min(250px, 100%); }
+.triage-option { padding: 7px 0; font-size: 13px; color: var(--ink); }
+.triage-option span { flex: 1; }
+.triage-option output { min-width: 4ch; font: 12px var(--mono); text-align: right; }
+.triage-option .s-text-input, .triage-signal-add input.triage-weight { width: 84px; }
+.triage-words { display: block; color: var(--ink); font-size: 13px; margin-top: 6px; }
+.triage-preferences textarea.rule-input {
+  display: block;
+  width: 100%;
+  height: auto;
+  resize: vertical;
+  font: 12px/1.6 var(--mono);
+  margin: 7px 0;
+}
+.triage-option-buttons { margin: 10px 0; }
+.triage-source-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); column-gap: 22px; }
+.triage-signal-list { max-height: 180px; overflow-y: auto; display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .triage-signal-chip {
   display: inline-flex;
   align-items: center;

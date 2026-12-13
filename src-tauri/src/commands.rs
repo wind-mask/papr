@@ -1458,20 +1458,11 @@ pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<(
         .unwrap_or(false);
     db::set_starred(&conn, id, starred)?;
     enqueue_if_connected(&conn, id, "starred", starred);
-    // Only a transition into starred is a new interest signal: repeated
-    // `starred=true` writes must not keep inflating the same tag weights.
-    let newly_starred = starred && !was_starred;
-    if newly_starred {
-        bump_article_tags(&conn, id, 0.9);
-        // Other unread articles sharing these tags may now deserve a higher
-        // score. Recompute with zero LLM calls; a failure here must not undo
-        // the star, so it is logged rather than propagated.
+    if starred != was_starred {
         if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
             log::warn!("triage recompute after star failed: {e}");
         }
-    }
-    drop(conn);
-    if newly_starred {
+        drop(conn);
         let _ = app.emit("triage-updated", ());
     }
     Ok(())
@@ -6097,13 +6088,22 @@ pub async fn delete_tag(state: State<'_, AppState>, id: i64) -> AppResult<()> {
 /// Attach or detach a tag from one article.
 #[tauri::command]
 pub async fn set_article_tag(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
     tag_id: i64,
     on: bool,
 ) -> AppResult<()> {
     let conn = state.db.lock().await;
-    db::set_article_tag(&conn, article_id, tag_id, on)
+    db::set_article_tag(&conn, article_id, tag_id, on)?;
+    if on {
+        if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
+            log::warn!("triage recompute after tag failed: {e}");
+        }
+        drop(conn);
+        let _ = app.emit("triage-updated", ());
+    }
+    Ok(())
 }
 
 // ─────────────────────────── filter rules ───────────────────────────
@@ -6419,7 +6419,9 @@ pub async fn create_highlight(
         },
     )?;
     // Highlighting is a deep-reading signal on the article's extracted tags.
-    bump_article_tags(&conn, article_id, 0.6);
+    if triage::preferences::Preferences::load(&conn).is_ok_and(|p| p.learn_highlights) {
+        bump_article_tags(&conn, article_id, 0.6);
+    }
     // Re-score other unread articles sharing those tags, then refresh the list.
     // A recompute failure must not lose the highlight, so log it.
     if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
@@ -6650,6 +6652,8 @@ pub(crate) async fn run_triage_batch_inner(
                 return Err(e);
             }
         };
+        let tags: Vec<_> = parsed.values().flat_map(|item| item.tags.iter().cloned()).collect();
+        warm_triage_vectors(state, Some(&tags)).await;
         let stats = {
             let conn = state.db.lock().await;
             let (high_th, low_th) = triage::triage_thresholds(&conn);
@@ -6777,12 +6781,67 @@ pub async fn triage_dismiss_low_batch(
     Ok(changed)
 }
 
+/// Populate the local tag cache without holding the writer during ONNX inference.
+async fn warm_triage_vectors(state: &AppState, tags: Option<&[String]>) {
+    let missing = {
+        let conn = state.read().await;
+        triage::profile::missing_vectors(&conn, tags).unwrap_or_default()
+    };
+    for chunk in missing.chunks(32) {
+        let Ok(vectors) = triage::profile::embed_tags(&state.embeddings, chunk).await else {
+            break; // Exact and alias matching remain available without E5.
+        };
+        let conn = state.db.lock().await;
+        if let Err(e) = triage::profile::cache_vectors(&conn, chunk, vectors) {
+            log::warn!("triage tag cache failed: {e}");
+            break;
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn triage_preferences(state: State<'_, AppState>) -> AppResult<serde_json::Value> {
+    let conn = state.read().await;
+    Ok(serde_json::json!({
+        "config": triage::preferences::Preferences::load(&conn)?,
+        "defaultPrompt": triage::preferences::DEFAULT_PROMPT,
+        "artPrompt": triage::preferences::ART_PROMPT,
+        "localVectors": EmbeddingSettings::from_conn(&conn).engine == "builtin"
+            && crate::embeddings::builtin_model_files_ready(state.embeddings.model_dir()),
+    }))
+}
+
+#[tauri::command]
+pub async fn triage_save_preferences(
+    state: State<'_, AppState>,
+    config: triage::preferences::Preferences,
+) -> AppResult<()> {
+    {
+        let conn = state.db.lock().await;
+        config.save(&conn)?;
+    }
+    warm_triage_vectors(&state, None).await;
+    let conn = state.db.lock().await;
+    triage::recompute_unread_triage_scores(&conn)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn triage_learn_history(state: State<'_, AppState>) -> AppResult<usize> {
+    let conn = state.db.lock().await;
+    let tx = conn.unchecked_transaction()?;
+    let learned = triage::profile::learn_history(&tx)?;
+    triage::recompute_unread_triage_scores(&tx)?;
+    tx.commit()?;
+    Ok(learned)
+}
+
 #[tauri::command]
 pub async fn triage_list_interest_signals(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<InterestSignal>> {
     let conn = state.read().await;
-    db::list_interest_signals(&conn, 100)
+    db::list_interest_signals(&conn, -1)
 }
 
 /// Add or edit a manual interest tag. Manual signals never decay.
@@ -6795,8 +6854,15 @@ pub async fn triage_upsert_interest_signal(
     let Some((norm, display)) = triage::normalize_tag(&tag) else {
         return Err(AppError::code("emptyTag"));
     };
+    if !weight.is_finite() || !(-3.0..=3.0).contains(&weight) || tag.trim().chars().count() > 24 {
+        return Err(AppError::code("triageBadPreferences"));
+    }
+    {
+        let conn = state.db.lock().await;
+        db::upsert_manual_interest_signal(&conn, &norm, &display, weight)?;
+    }
+    warm_triage_vectors(&state, None).await;
     let conn = state.db.lock().await;
-    db::upsert_manual_interest_signal(&conn, &norm, &display, weight)?;
     triage::recompute_unread_triage_scores(&conn)?;
     Ok(())
 }
@@ -6807,16 +6873,26 @@ pub async fn triage_delete_interest_signal(
     tag_norm: String,
 ) -> AppResult<()> {
     let conn = state.db.lock().await;
-    db::delete_interest_signal(&conn, &tag_norm)?;
-    triage::recompute_unread_triage_scores(&conn)?;
+    let tx = conn.unchecked_transaction()?;
+    db::delete_interest_signal(&tx, &tag_norm)?;
+    tx.execute("DELETE FROM triage_tag_vectors WHERE tag_norm=?1", [&tag_norm])?;
+    triage::recompute_unread_triage_scores(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn triage_clear_interest_signals(state: State<'_, AppState>) -> AppResult<()> {
+pub async fn triage_clear_interest_signals(state: State<'_, AppState>, learned_only: Option<bool>) -> AppResult<()> {
     let conn = state.db.lock().await;
-    db::clear_interest_signals(&conn)?;
-    triage::recompute_unread_triage_scores(&conn)?;
+    let tx = conn.unchecked_transaction()?;
+    if learned_only.unwrap_or(false) {
+        tx.execute("DELETE FROM user_interest_signals WHERE source='learned'", [])?;
+        tx.execute("DELETE FROM triage_feedback", [])?;
+    } else {
+        db::clear_interest_signals(&tx)?;
+    }
+    triage::recompute_unread_triage_scores(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 

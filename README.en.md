@@ -81,6 +81,15 @@ The core enhancements over upstream, following the storyline "subscribe → read
 - Set the number of articles per click in **Settings → AI & Models → AI triage**. The default is 48 and the range is 1–10,000. Repeated clicks queue runs in order. Each run skips articles that already have scores. Automatic runs after refresh respect this limit and process at most 36 unread articles.
 - The triage menu breaks down the current scope by unread, read and total. Scored includes low scores. Pending excludes failed attempts, which have a separate count.
 - The arrow beside AI triage lets you retry failures or process all unread articles or the entire library. Both library actions ask for confirmation and bypass the per-click limit. Pause and resume as needed. The app saves completed batches, checks the monthly budget before each request and sends up to 12 articles at a time. It uses the routed model’s output limit and retries truncated batches in smaller groups.
+- **Include images in triage** is off by default. Enable it only for slots with vision models. The desktop app downloads the first inline image or cover from the image host and sends up to one JPEG thumbnail per article to the selected model, with the longest edge limited to 512 pixels. Cloud charges may increase. If an image is unavailable, the article is scored from text. CLI triage uses text only.
+
+#### Configure triage and interests
+
+Choose a global or folder prompt under **Settings → AI & Models → AI triage** and select **Save triage settings**. Papr supplies the response format. Each folder can use a custom prompt or a preset you select. Renaming a folder preserves its settings. Leave the prompt blank to inherit the nearest parent prompt or the global default. Different prompts run in separate requests. New criteria apply to future requests.
+
+- **Interest weights** range from −3 to +3. Clicking and saving an existing interest pins its weight. Adjusting strength and decay updates previously scored unread articles locally, with a maximum combined adjustment of ±2.5 per article.
+- **Semantic matching** checks names and synonyms first. Built-in E5 compares the remaining AI tags with manual interests at a default similarity threshold of 0.92. Write one synonym group per line, such as `二次元 = anime, アニメ`. Names and synonyms work without E5. The profile stays local. The selected model receives any details you write into prompts.
+- **Learning sources** have separate switches for stars, tags you add, highlights, rescues and dismissals. Stars and user-applied tags teach Papr about the article’s AI tags. Adding a label also teaches its name. Import existing stars and tags on demand. Repeating the import does not add the same weight twice. Disabling a source preserves past learning. You can pause using learned weights or clear them while keeping manual interests.
 
 ### 🗂️ 5. Topics — Automatic Topic Categorization ([#38](https://github.com/AmintaCCCP/papr/pull/38))
 

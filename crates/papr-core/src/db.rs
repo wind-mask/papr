@@ -597,6 +597,25 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             "ALTER TABLE folders ADD COLUMN parent_id INTEGER REFERENCES folders(id) ON DELETE SET NULL;
              CREATE INDEX idx_folders_parent ON folders(parent_id);",
         ),
+        // v33: local multilingual tag vectors and idempotent interest learning.
+        M::up(
+            "CREATE TABLE triage_tag_vectors (
+                tag_norm TEXT PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                vector BLOB NOT NULL
+             );
+             CREATE TABLE triage_feedback (
+                article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                source TEXT NOT NULL,
+                tag_norm TEXT NOT NULL,
+                PRIMARY KEY(article_id, source, tag_norm)
+             );
+             INSERT OR IGNORE INTO triage_feedback
+               SELECT a.id, 'star', t.tag_norm FROM articles a
+               JOIN article_ai_tags t ON t.article_id = a.id
+               JOIN user_interest_signals s ON s.tag_norm=t.tag_norm
+               WHERE a.is_starred=1 AND s.source='learned';",
+        ),
     ])
 });
 
@@ -3459,10 +3478,15 @@ pub fn set_read(conn: &Connection, id: i64, read: bool) -> AppResult<()> {
 }
 
 pub fn set_starred(conn: &Connection, id: i64, starred: bool) -> AppResult<()> {
-    conn.execute(
-        "UPDATE articles SET is_starred = ?2 WHERE id = ?1",
+    let changed = conn.execute(
+        "UPDATE articles SET is_starred = ?2 WHERE id = ?1 AND is_starred != ?2",
         params![id, starred],
     )?;
+    if changed > 0 && starred {
+        if let Err(e) = crate::triage::profile::learn_article(conn, id, true, false) {
+            log::warn!("Could not learn from star: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -3788,11 +3812,16 @@ pub fn delete_tag(conn: &Connection, id: i64) -> AppResult<()> {
 /// Attach (`on = true`) or detach a tag from one article.
 pub fn set_article_tag(conn: &Connection, article_id: i64, tag_id: i64, on: bool) -> AppResult<()> {
     if on {
-        conn.execute(
+        let added = conn.execute(
             "INSERT INTO article_tags(article_id, tag_id) VALUES (?1, ?2)
              ON CONFLICT DO NOTHING",
             params![article_id, tag_id],
         )?;
+        if added > 0 {
+            if let Err(e) = crate::triage::profile::learn_article(conn, article_id, false, true) {
+                log::warn!("Could not learn from tag: {e}");
+            }
+        }
     } else {
         conn.execute(
             "DELETE FROM article_tags WHERE article_id = ?1 AND tag_id = ?2",
@@ -6321,7 +6350,7 @@ pub fn interest_signal_map(
 pub fn list_interest_signals(conn: &Connection, limit: i64) -> AppResult<Vec<InterestSignal>> {
     let mut stmt = conn.prepare(
         "SELECT tag_norm, tag_display, weight, source, hit_count, updated_at
-         FROM user_interest_signals ORDER BY weight DESC, hit_count DESC LIMIT ?1",
+         FROM user_interest_signals ORDER BY source DESC, weight DESC, hit_count DESC LIMIT ?1",
     )?;
     let rows = stmt
         .query_map(params![limit], |r| {
@@ -6370,6 +6399,8 @@ pub fn delete_interest_signal(conn: &Connection, tag_norm: &str) -> AppResult<()
 
 pub fn clear_interest_signals(conn: &Connection) -> AppResult<()> {
     conn.execute("DELETE FROM user_interest_signals", [])?;
+    conn.execute("DELETE FROM triage_feedback", [])?;
+    conn.execute("DELETE FROM triage_tag_vectors", [])?;
     Ok(())
 }
 
@@ -6518,6 +6549,9 @@ pub fn dismiss_low_triage_articles(
             .collect::<Result<Vec<(String, String)>, _>>()?;
         ignored_tags.extend(tags);
     }
+    if !crate::triage::preferences::Preferences::load(&tx)?.learn_dismissals {
+        ignored_tags.clear();
+    }
     let mut applied: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (norm, display) in ignored_tags {
         if !applied.insert(norm.clone()) {
@@ -6583,7 +6617,7 @@ pub fn rescue_article_triage(
     )?;
     // A repeated rescue is a no-op: boosting the same tags again would inflate
     // the profile on every duplicate request.
-    if !already_rescued {
+    if !already_rescued && crate::triage::preferences::Preferences::load(&tx)?.learn_rescues {
         for (norm, display) in &tags {
             bump_interest_signal(&tx, norm, display, 1.8, "learned", -3.0, 3.0)?;
         }
@@ -7833,7 +7867,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 32);
+        assert_eq!(version, 33);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -7863,7 +7897,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 32);
+        assert_eq!(version, 33);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -7953,7 +7987,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 32);
+        assert_eq!(version, 33);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -8236,7 +8270,7 @@ mod tests {
     #[test]
     fn startup_migrations_preserve_existing_databases() {
         for version in [
-            0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+            0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -8248,7 +8282,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(32)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(33)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -8277,27 +8311,27 @@ mod tests {
                     31
                 );
             }
-            if version == 33 {
+            if version == 34 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 33).unwrap();
+                conn.pragma_update(None, "user_version", 34).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 33 {
+            if version == 34 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    33
+                    34
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    32
+                    33
                 );
                 if version == 31 {
                     assert_eq!(folder_info(&conn, 1).unwrap(), ("Legacy".into(), None));

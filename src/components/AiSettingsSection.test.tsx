@@ -39,6 +39,18 @@ const h = vi.hoisted(() => {
 
   return {
     config,
+    triagePreferences: vi.fn(async () => ({
+      config: {
+        prompt: "", folderPrompts: {}, semantic: true, similarity: 0.92,
+        aliases: "二次元 = anime", learnStars: true, learnTags: true, learnHighlights: true,
+        learnRescues: true, learnDismissals: true, useLearned: true, halfLifeDays: 60, strength: 1,
+      },
+      defaultPrompt: "Article quality", artPrompt: "Art quality", localVectors: true,
+    })),
+    triageSavePreferences: vi.fn(async (_config: unknown) => {}),
+    triageLearnHistory: vi.fn(async () => 2),
+    triageUpsertInterestSignal: vi.fn(async (_tag: string, _weight: number) => {}),
+    triageClearInterestSignals: vi.fn(async (_learnedOnly: boolean) => {}),
     embeddingGetStatus: vi.fn<() => Promise<EmbeddingIndexStatus>>(),
     getAiRoutingConfig: vi.fn(async () => config),
     saveAiRoutingConfig: vi.fn(async () => {}),
@@ -69,6 +81,18 @@ vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
   return {
     ...actual,
+    listFolders: async () => [
+      { id: 2, name: "Gallery", parentId: null },
+      { id: 3, name: "daily", parentId: 2 },
+    ],
+    triageListInterestSignals: async () => [
+      { tagNorm: "ink", tagDisplay: "Ink", source: "learned", weight: 0.9 },
+    ],
+    triagePreferences: h.triagePreferences,
+    triageSavePreferences: h.triageSavePreferences,
+    triageLearnHistory: h.triageLearnHistory,
+    triageUpsertInterestSignal: h.triageUpsertInterestSignal,
+    triageClearInterestSignals: h.triageClearInterestSignals,
     embeddingGetStatus: h.embeddingGetStatus,
     getAiRoutingConfig: h.getAiRoutingConfig,
     saveAiRoutingConfig: h.saveAiRoutingConfig,
@@ -130,6 +154,52 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("AiSettingsSection", () => {
+  it("saves inherited prompts, semantic matching and feedback sources together", async () => {
+    const view = renderSection();
+    const scope = await view.findByLabelText(i18n.t("triage.scope"));
+    const prompt = view.getByLabelText(i18n.t("triage.prompt")) as HTMLTextAreaElement;
+    expect(prompt.placeholder).toBe("Article quality");
+    fireEvent.change(prompt, { target: { value: "New global" } });
+    fireEvent.change(scope, { target: { value: "2" } });
+    expect(prompt.placeholder).toBe("New global");
+    fireEvent.click(view.getByText(i18n.t("triage.artPreset")));
+    expect(prompt.value).toBe("Art quality");
+    fireEvent.change(prompt, { target: { value: "Prefer landscapes" } });
+    fireEvent.change(scope, { target: { value: "3" } });
+    expect(prompt.placeholder).toBe("Prefer landscapes");
+    fireEvent.change(prompt, { target: { value: "Local criteria" } });
+    fireEvent.click(view.getByText(i18n.t("triage.inherit")));
+    expect(prompt.value).toBe("");
+    expect(prompt.placeholder).toBe("Prefer landscapes");
+    fireEvent.change(view.getByLabelText(i18n.t("triage.aliases")), { target: { value: "风景 = landscape" } });
+    fireEvent.change(view.getByLabelText(i18n.t("triage.similarity")), { target: { value: "0.94" } });
+    fireEvent.click(view.getByLabelText(i18n.t("triage.learnStars")));
+    fireEvent.click(view.getByLabelText(i18n.t("triage.learnHighlights")));
+    const history = view.getByText(i18n.t("triage.learnHistory")) as HTMLButtonElement;
+    expect(history.disabled).toBe(true);
+    fireEvent.click(view.getByText(i18n.t("triage.saveConfig")));
+    await waitFor(() => expect(h.triageSavePreferences).toHaveBeenCalledWith(expect.objectContaining({
+      prompt: "New global", folderPrompts: { "2": "Prefer landscapes" }, similarity: 0.94,
+      aliases: "风景 = landscape", learnHighlights: false, learnStars: false, learnTags: true,
+    })));
+    await waitFor(() => expect(history.disabled).toBe(false));
+    fireEvent.click(history);
+    await waitFor(() => expect(h.triageLearnHistory).toHaveBeenCalledTimes(1));
+  });
+
+  it("edits learned tags as signed manual weights and can clear just the learned profile", async () => {
+    const view = renderSection();
+    fireEvent.click(await view.findByTitle(i18n.t("triage.editSignal")));
+    const weight = view.getByLabelText(i18n.t("triage.weight"));
+    fireEvent.change(weight, { target: { value: "-1.8" } });
+    fireEvent.click(view.getByText(i18n.t("triage.saveSignal")));
+    await waitFor(() => expect(h.triageUpsertInterestSignal).toHaveBeenCalledWith("Ink", -1.8));
+    fireEvent.click(view.getByText(i18n.t("triage.clearLearned")));
+    const dialog = await view.findByRole("alertdialog");
+    fireEvent.click(dialog.querySelector("button.primary")!);
+    await waitFor(() => expect(h.triageClearInterestSignals).toHaveBeenCalledWith(true));
+  });
+
   it("validates the per-click limit and opts into triage images by model slot", async () => {
     const view = renderSection();
     const limit = await view.findByLabelText(i18n.t("triage.runLimit")) as HTMLInputElement;
