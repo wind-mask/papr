@@ -171,7 +171,7 @@ enum Cmd {
     },
     /// List folders with their feed counts.
     Folders,
-    /// Manage folders (create / rename / delete).
+    /// Manage folders (create / move / rename / delete).
     Folder {
         #[command(subcommand)]
         cmd: FolderCmd,
@@ -301,11 +301,21 @@ enum IndexCmd {
 
 #[derive(Subcommand)]
 enum FolderCmd {
-    /// Create a folder (idempotent on name).
-    Create { name: String },
+    /// Create a folder (idempotent among siblings).
+    Create {
+        name: String,
+        #[arg(long, value_name = "ID")]
+        parent: Option<i64>,
+    },
+    /// Move a folder and its contents (omit --parent to move to the root).
+    Move {
+        id: i64,
+        #[arg(long, value_name = "ID")]
+        parent: Option<i64>,
+    },
     /// Rename a folder.
     Rename { id: i64, name: String },
-    /// Delete a folder (its feeds become folderless).
+    /// Delete a folder, promoting its children and feeds one level.
     Delete {
         id: i64,
         #[arg(long)]
@@ -856,7 +866,7 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
 fn cmd_feeds(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
     let feeds = db::list_feeds(&conn).map_err(db_err)?;
-    let folders = db::list_folders(&conn).map_err(db_err)?;
+    let folders = db::folder_paths(&conn).map_err(db_err)?;
 
     if feeds.is_empty() {
         let mut d = Doc::new();
@@ -873,9 +883,6 @@ fn cmd_feeds(path: &Path) -> Result<String, AxiError> {
     d.set("unread", total_unread);
 
     // Group by folder so an agent sees the organisation; folderless feeds last.
-    let folder_name = |id: Option<i64>| -> Option<String> {
-        id.and_then(|fid| folders.iter().find(|f| f.id == fid).map(|f| f.name.clone()))
-    };
     let mut groups = serde_json::Map::new();
     for folder in &folders {
         let group: Vec<_> = feeds
@@ -883,12 +890,15 @@ fn cmd_feeds(path: &Path) -> Result<String, AxiError> {
             .filter(|f| f.folder_id == Some(folder.id))
             .collect();
         if !group.is_empty() {
-            groups.insert(folder.name.clone(), feed_rows(&group));
+            groups.insert(display_folder_path(&folder.components), feed_rows(&group));
         }
     }
     let loose: Vec<_> = feeds
         .iter()
-        .filter(|f| folder_name(f.folder_id).is_none())
+        .filter(|f| {
+            f.folder_id
+                .is_none_or(|id| !folders.iter().any(|f| f.id == id))
+        })
         .collect();
     if !loose.is_empty() {
         groups.insert("(no folder)".to_string(), feed_rows(&loose));
@@ -1877,15 +1887,28 @@ async fn cmd_extract(path: &Path, id: i64) -> Result<String, AxiError> {
     Ok(d.into_toon())
 }
 
+/// Escape literal separators so one folder named "A/B" cannot overwrite
+/// the nested path "A" → "B" in the by_folder map.
+fn display_folder_path(components: &[String]) -> String {
+    components
+        .iter()
+        .map(|s| s.replace('\\', "\\\\").replace('/', "\\/"))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn cmd_folders(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
-    let folders = db::list_folders(&conn).map_err(db_err)?;
+    let folders = db::folder_paths(&conn).map_err(db_err)?;
     let feeds = db::list_feeds(&conn).map_err(db_err)?;
     let rows: Vec<Value> = folders
         .iter()
         .map(|f| {
             let n = feeds.iter().filter(|x| x.folder_id == Some(f.id)).count();
-            json!({ "id": f.id, "name": f.name, "feeds": n })
+            json!({
+                "id": f.id, "name": f.components.last(), "parent_id": f.parent_id,
+                "path": display_folder_path(&f.components), "feeds": n
+            })
         })
         .collect();
     let mut d = Doc::new();
@@ -1901,9 +1924,16 @@ fn cmd_folders(path: &Path) -> Result<String, AxiError> {
 fn cmd_folder(path: &Path, cmd: FolderCmd) -> Result<String, AxiError> {
     let conn = open_rw(path)?;
     match cmd {
-        FolderCmd::Create { name } => {
-            let id = db::create_folder(&conn, &name).map_err(db_err)?;
+        FolderCmd::Create { name, parent } => {
+            let id = db::create_folder(&conn, &name, parent).map_err(db_err)?;
             ok_line(format!("folder: #{id} {name}"))
+        }
+        FolderCmd::Move { id, parent } => {
+            db::move_folder(&conn, id, parent).map_err(db_err)?;
+            match parent {
+                Some(pid) => ok_line(format!("folder: #{id} moved to folder {pid}")),
+                None => ok_line(format!("folder: #{id} moved to root")),
+            }
         }
         FolderCmd::Rename { id, name } => {
             db::rename_folder(&conn, id, &name).map_err(db_err)?;
@@ -2274,32 +2304,8 @@ fn cmd_opml(path: &Path, cmd: OpmlCmd) -> Result<String, AxiError> {
             })?;
             let imported = papr_core::opml::parse(&content)
                 .map_err(|e| AxiError::runtime(format!("invalid OPML: {e}")))?;
-            let mut added = 0usize;
-            let mut skipped = 0usize;
-            for f in &imported {
-                if db::find_feed_by_url(&conn, &f.feed_url)
-                    .map_err(db_err)?
-                    .is_some()
-                {
-                    skipped += 1;
-                    continue;
-                }
-                let folder_id = match &f.folder {
-                    Some(name) => Some(db::create_folder(&conn, name).map_err(db_err)?),
-                    None => None,
-                };
-                db::insert_feed(
-                    &conn,
-                    &f.feed_url,
-                    None,
-                    &f.title,
-                    None,
-                    papr_core::models::SourceType::Rss,
-                    folder_id,
-                )
-                .map_err(db_err)?;
-                added += 1;
-            }
+            let (added, skipped) =
+                papr_core::opml::import_feeds(&conn, &imported, None).map_err(db_err)?;
             let mut d = Doc::new();
             d.set("import", json!({ "added": added, "skipped": skipped }));
             if added > 0 {
@@ -3010,7 +3016,8 @@ fn count_articles(
         ArticleQuery::Folder(id) => (
             format!(
                 "SELECT count(*) FROM articles WHERE feed_id IN \
-                 (SELECT id FROM feeds WHERE folder_id = ?1){unread}"
+                 (SELECT id FROM feeds WHERE folder_id IN ({})){unread}",
+                db::FOLDER_SUBTREE_SQL
             ),
             Some(*id),
         ),
@@ -3299,6 +3306,42 @@ fn render_error(e: &AxiError) -> String {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn folder_commands_accept_optional_parent_and_paths_escape_separators() {
+        let cli = Cli::try_parse_from(["papr", "folder", "create", "A", "--parent", "4"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(Cmd::Folder {
+                cmd: FolderCmd::Create {
+                    parent: Some(4),
+                    ..
+                }
+            })
+        ));
+        let cli = Cli::try_parse_from(["papr", "folder", "move", "5", "--parent", "4"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(Cmd::Folder {
+                cmd: FolderCmd::Move {
+                    id: 5,
+                    parent: Some(4)
+                }
+            })
+        ));
+        let cli = Cli::try_parse_from(["papr", "folder", "move", "5"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(Cmd::Folder {
+                cmd: FolderCmd::Move {
+                    id: 5,
+                    parent: None
+                }
+            })
+        ));
+        assert_eq!(display_folder_path(&["A".into(), "B".into()]), "A/B");
+        assert_eq!(display_folder_path(&["A/B".into()]), r"A\/B");
+    }
 
     /// CI guard against the installable skill drifting from the actual CLI
     /// surface: every command must be documented as a `papr <name>` example, and

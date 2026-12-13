@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { flattenFolderOptions } from "../lib/folderTree";
 import { useUi } from "../store";
 import { feedHost, relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
@@ -43,7 +44,7 @@ interface Props {
 
 interface Item {
   id: string;
-  group: "action" | "feed" | "article";
+  group: "action" | "feed" | "folder" | "article";
   icon: IconName | null;
   feed?: Feed;
   label: string;
@@ -134,6 +135,13 @@ export default function CommandPalette({
     enabled: open,
   });
 
+  const folders = useQuery({
+    queryKey: ["folders"],
+    queryFn: api.listFolders,
+    select: flattenFolderOptions,
+    enabled: open,
+  });
+
   const articleResults = useQuery({
     queryKey: ["cp-search", debounced, searchMode],
     queryFn: () => api.searchArticlesHybrid(debounced, searchMode, 10),
@@ -201,6 +209,19 @@ export default function CommandPalette({
       });
     }
 
+    const matchedFolders = (folders.data ?? [])
+      .filter((f) => !q || f.path.toLowerCase().includes(q))
+      .slice(0, 6);
+    for (const f of matchedFolders) {
+      out.push({
+        id: `folder-${f.id}`,
+        group: "folder",
+        icon: "folder",
+        label: f.path,
+        run: () => useUi.getState().select({ kind: "folder", value: f.id }, f.path),
+      });
+    }
+
     if (q) {
       for (const hit of articleResults.data ?? []) {
         const a = hit.article;
@@ -218,7 +239,7 @@ export default function CommandPalette({
     }
 
     return out;
-  }, [debounced, hasArticle, feeds.data, articleResults.data, onAction, onNavigateFeed, onNavigateArticle, t]);
+  }, [debounced, hasArticle, feeds.data, folders.data, articleResults.data, onAction, onNavigateFeed, onNavigateArticle, t]);
 
   useEffect(() => {
     if (active >= items.length) setActive(0);
@@ -322,7 +343,9 @@ export default function CommandPalette({
                   <Icon name={it.icon ?? "rss"} size={15} />
                 )}
               </span>
-              <span className="cp-label">{it.label}</span>
+              <span className="cp-label" title={it.group === "folder" ? it.label : undefined}>
+                {it.label}
+              </span>
               {it.matchSource && (
                 <span
                   className={`cp-hit-badge is-${it.matchSource}`}
@@ -397,6 +420,7 @@ export default function CommandPalette({
             <>
               {renderGroup("action", t("commandPalette.groupActions"))}
               {renderGroup("feed", t("commandPalette.groupFeeds"))}
+              {renderGroup("folder", t("commandPalette.groupFolders"))}
               {renderGroup("article", t("commandPalette.groupArticles"))}
               {/* The article search failing must not be masked just because an
                   action or feed still matched the query — `items.length` would

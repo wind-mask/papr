@@ -53,9 +53,23 @@ pub async fn list_folders(state: State<'_, AppState>) -> AppResult<Vec<Folder>> 
 }
 
 #[tauri::command]
-pub async fn create_folder(state: State<'_, AppState>, name: String) -> AppResult<i64> {
+pub async fn create_folder(
+    state: State<'_, AppState>,
+    name: String,
+    parent_id: Option<i64>,
+) -> AppResult<i64> {
     let conn = state.db.lock().await;
-    db::create_folder(&conn, &name)
+    db::create_folder(&conn, &name, parent_id)
+}
+
+#[tauri::command]
+pub async fn move_folder(
+    state: State<'_, AppState>,
+    id: i64,
+    parent_id: Option<i64>,
+) -> AppResult<()> {
+    let conn = state.db.lock().await;
+    db::move_folder(&conn, id, parent_id)
 }
 
 #[tauri::command]
@@ -1715,33 +1729,7 @@ pub async fn import_opml(app: AppHandle, content: String) -> AppResult<usize> {
     let count = {
         let state = app.state::<AppState>();
         let conn = state.db.lock().await;
-        // One transaction for the whole import — a mid-list failure rolls
-        // back rather than leaving feeds (and auto-created folders) partly
-        // imported.
-        let tx = conn.unchecked_transaction()?;
-        let mut added = 0;
-        for feed in imported {
-            if db::find_feed_by_url(&tx, &feed.feed_url)?.is_some() {
-                continue;
-            }
-            let folder_id = match &feed.folder {
-                Some(name) => Some(db::folder_id_by_name(&tx, name)?),
-                None => None,
-            };
-            let source_type = parse::detect_source_type(&feed.feed_url);
-            db::insert_feed(
-                &tx,
-                &feed.feed_url,
-                None,
-                &feed.title,
-                None,
-                source_type,
-                folder_id,
-            )?;
-            added += 1;
-        }
-        tx.commit()?;
-        added
+        opml::import_feeds(&conn, &imported, None)?.0
     };
     // Newly imported feeds have no articles yet — kick off a refresh. Pass
     // wait_if_busy so it queues behind any in-flight refresh instead of

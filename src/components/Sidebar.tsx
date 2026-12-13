@@ -1,11 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
 import * as api from "../api";
 import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
 import { withUndo, reportError } from "../toast";
+import {
+  buildFolderTree, flattenFolderOptions, formatFolderPath,
+  getAncestorIds, getDescendantIds, type FolderNode,
+} from "../lib/folderTree";
 import { isMac, modCombo } from "../lib/platform";
 import { tagColor, TAG_PALETTE } from "../lib/tagColors";
 import type { ArticleQuery, Feed, Folder, Tag, Topic } from "../types";
@@ -44,9 +48,11 @@ const onActivate = (fn: () => void) => (e: React.KeyboardEvent) => {
   }
 };
 
+type Drag = { kind: "feed"; id: number } | { kind: "folder"; id: number };
+
 type Menu =
   | { x: number; y: number; kind: "feed"; feed: Feed }
-  | { x: number; y: number; kind: "folder"; folder: Folder }
+  | { x: number; y: number; kind: "folder"; folder: Folder; moving?: boolean }
   | { x: number; y: number; kind: "tag"; tag: Tag }
   | { x: number; y: number; kind: "topic"; topic: Topic };
 
@@ -161,7 +167,7 @@ export default function Sidebar({
 
   const [menu, setMenu] = useState<Menu | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
-  const [dragId, setDragId] = useState<number | null>(null);
+  const [drag, setDrag] = useState<Drag | null>(null);
   const [dropFolder, setDropFolder] = useState<number | "none" | null>(null);
   const [tagDragId, setTagDragId] = useState<number | null>(null);
   const [tagOverId, setTagOverId] = useState<number | null>(null);
@@ -207,17 +213,23 @@ export default function Sidebar({
     withUndo({
       text: toastText,
       apply: () => {
-        qc.setQueryData<{ id: number }[]>([cacheKey], (old) =>
-          old?.filter((x) => x.id !== id),
-        );
-        // Deleting a folder orphans its feeds to "uncategorized" (the DB FK
-        // is ON DELETE SET NULL) — mirror that so they don't briefly vanish
-        // from the tree during the undo window.
         if (kind === "folder") {
+          // Mirror delete_folder: promote only direct children and feeds.
+          const parentId = qc.getQueryData<Folder[]>(["folders"])
+            ?.find((f) => f.id === id)?.parentId ?? null;
+          qc.setQueryData<Folder[]>(["folders"], (old) =>
+            old?.filter((f) => f.id !== id).map((f) =>
+              f.parentId === id ? { ...f, parentId } : f,
+            ),
+          );
           qc.setQueryData<Feed[]>(["feeds"], (old) =>
             old?.map((f) =>
-              f.folderId === id ? { ...f, folderId: null } : f,
+              f.folderId === id ? { ...f, folderId: parentId } : f,
             ),
+          );
+        } else {
+          qc.setQueryData<{ id: number }[]>([cacheKey], (old) =>
+            old?.filter((x) => x.id !== id),
           );
         }
         const st = useUi.getState();
@@ -248,72 +260,144 @@ export default function Sidebar({
   const allTags = tags.data ?? [];
   const isActive = (q: ArticleQuery) => !briefingOpen && sameQuery(q, query);
 
-  // Keep the selected feed in view. Opening an article from search jumps the
-  // selection to a feed that may be scrolled out of sight — or hidden inside a
-  // collapsed folder — so reveal it whenever the selection changes (issue #75).
-  // `block: "nearest"` is a no-op when the row is already visible, so a plain
-  // in-sidebar click never jolts the list.
-  const activeFeedRef = useRef<HTMLDivElement>(null);
-  // Remember which selection we last scrolled to, so a background feeds refetch
-  // or an unrelated folder toggle (both re-run this effect) doesn't yank the
-  // list back to the active feed.
-  const lastScrolledRef = useRef("");
+  const tree = useMemo(() => buildFolderTree(allFolders), [allFolders]);
+  const selectedFolderId = query.kind === "folder" ? query.value
+    : query.kind === "feed" ? allFeeds.find((f) => f.id === query.value)?.folderId
+    : null;
+  const ancestors = useMemo(() => {
+    if (selectedFolderId == null) return [];
+    const ids = getAncestorIds(allFolders, selectedFolderId);
+    if (query.kind === "feed") ids.push(selectedFolderId);
+    return ids;
+  }, [allFolders, selectedFolderId, query.kind]);
+
+  // Refresh the title and AI context after an ancestor is moved, renamed,
+  // deleted or restored. Re-selecting would close the user's open article.
   useEffect(() => {
-    const key = JSON.stringify(query);
-    if (key === lastScrolledRef.current) return;
-    if (query.kind === "feed") {
-      const feed = allFeeds.find((f) => f.id === query.value);
-      // A collapsed folder doesn't render its feed rows, so there's nothing to
-      // scroll to yet — expand it and let this effect re-run (collapsed dep)
-      // once the row is mounted.
-      if (feed?.folderId != null && collapsed[feed.folderId]) {
-        setCollapsed((s) => ({ ...s, [feed.folderId!]: false }));
-        return;
-      }
+    if (query.kind !== "folder" || !folders.data) return;
+    const path = formatFolderPath(folders.data, query.value);
+    const state = useUi.getState();
+    if (path && state.query === query && state.queryLabel !== path) {
+      useUi.setState({ queryLabel: path });
     }
-    lastScrolledRef.current = key;
-    activeFeedRef.current?.scrollIntoView({ block: "nearest" });
-  }, [query, allFeeds, collapsed]);
+  }, [query, folders.data]);
 
-  // "Unread only" hides feeds with nothing unread, decluttering large
-  // sidebars. The currently-selected feed is always kept so it doesn't vanish
-  // from under the user the moment its last article is marked read, and the
-  // filter is suspended mid-drag so a drag target never disappears.
-  const feedVisible = (f: Feed) =>
-    !unreadOnly ||
-    dragId != null ||
-    f.unreadCount > 0 ||
-    isActive({ kind: "feed", value: f.id });
-  const visibleFeeds = allFeeds.filter(feedVisible);
-  const ungrouped = visibleFeeds.filter((f) => f.folderId == null);
+  // Reveal the whole path on navigation (issue #75), including when the lists
+  // arrive asynchronously or a move changes the path. Respect manual collapse
+  // and avoid scrolling again on background count refreshes.
+  const activeRowRef = useRef<HTMLDivElement>(null);
+  const lastScrolledRef = useRef<{ query: ArticleQuery; path: string } | null>(null);
+  useEffect(() => {
+    if (briefingOpen || (query.kind !== "feed" && query.kind !== "folder")) {
+      lastScrolledRef.current = null;
+      return;
+    }
+    const path = ancestors.join("/");
+    const last = lastScrolledRef.current;
+    if (last?.query === query && last.path === path) return;
+    if (ancestors.some((id) => collapsed[id])) {
+      setCollapsed((prev) => {
+        const next = { ...prev };
+        for (const id of ancestors) delete next[id];
+        return next;
+      });
+      return;
+    }
+    if (!activeRowRef.current) return;
+    lastScrolledRef.current = { query, path };
+    activeRowRef.current.scrollIntoView?.({ block: "nearest" });
+  }, [query, briefingOpen, ancestors, collapsed, tree, feeds.data]);
 
-  // ── drag to move a feed between folders ──
-  const handleDrop = (target: number | null) => {
-    const feed = allFeeds.find((f) => f.id === dragId);
-    setDragId(null);
-    setDropFolder(null);
-    if (!feed || feed.folderId === target) return;
-    const folderName =
-      target == null
-        ? t("sidebar.uncategorized")
-        : allFolders.find((f) => f.id === target)?.name ?? "";
+  // Keep the current selection visible even after its last article is read.
+  // Suspend filtering during drags so empty destinations are reachable.
+  const filterUnread = unreadOnly && !drag;
+  const byFolder = new Map<number | null, Feed[]>();
+  for (const feed of allFeeds) {
+    if (filterUnread && !feed.unreadCount && !isActive({ kind: "feed", value: feed.id })) continue;
+    const group = byFolder.get(feed.folderId) ?? [];
+    group.push(feed);
+    byFolder.set(feed.folderId, group);
+  }
+  const ungrouped = byFolder.get(null) ?? [];
+
+  const moveFolder = (id: number, target: number | null) =>
     guard(
-      api.moveFeed(feed.id, target),
-      t("sidebar.toastMoved", { feed: feed.title, folder: folderName }),
+      api.moveFolder(id, target),
+      target == null ? t("sidebar.toastMovedTopLevel")
+        : t("sidebar.toastMovedTo", { folder: formatFolderPath(allFolders, target) }),
     );
+
+  const draggedFeed = drag?.kind === "feed" ? allFeeds.find((f) => f.id === drag.id) : null;
+  const draggedFolder = drag?.kind === "folder" ? allFolders.find((f) => f.id === drag.id) : null;
+  const blocked = useMemo(() => new Set(
+    draggedFolder ? [draggedFolder.id, ...getDescendantIds(allFolders, draggedFolder.id)] : [],
+  ), [allFolders, draggedFolder]);
+  const canDrop = (target: number | null) => {
+    if (draggedFeed) return draggedFeed.folderId !== target;
+    return !!draggedFolder && draggedFolder.parentId !== target &&
+      (target == null || !blocked.has(target));
   };
+  // A read branch can be hidden until the drag starts. Let the user reach
+  // its nested destinations without dropping the item first.
+  useEffect(() => {
+    if (typeof dropFolder !== "number" || !collapsed[dropFolder]) return;
+    const timer = window.setTimeout(() => {
+      setCollapsed((s) => ({ ...s, [dropFolder]: false }));
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [dropFolder, collapsed]);
+
+  const startDrag = (e: React.DragEvent, source: Drag) => {
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("application/x-papr-" + source.kind, String(source.id));
+    }
+    setDrag(source);
+  };
+  const endDrag = () => {
+    setDrag(null);
+    setDropFolder(null);
+  };
+  const dropZone = (target: number | null) => ({
+    className: dropFolder === (target ?? "none") ? "sb-drop-active" : undefined,
+    onDragOver: (e: React.DragEvent) => {
+      if (!canDrop(target)) return;
+      e.preventDefault();
+      setDropFolder(target ?? "none");
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
+      setDropFolder((current) => current === (target ?? "none") ? null : current);
+    },
+    onDrop: (e: React.DragEvent) => {
+      if (!canDrop(target)) return;
+      e.preventDefault();
+      endDrag();
+      if (draggedFolder) {
+        moveFolder(draggedFolder.id, target);
+      } else if (draggedFeed) {
+        guard(
+          api.moveFeed(draggedFeed.id, target),
+          t("sidebar.toastMoved", {
+            feed: draggedFeed.title,
+            folder: target == null ? t("sidebar.uncategorized") : formatFolderPath(allFolders, target),
+          }),
+        );
+      }
+    },
+  });
 
   // ── feed / folder context menus ──
   const feedMenu = (f: Feed): MenuEntry[] => {
-    const moves: MenuEntry[] = allFolders
+    const moves: MenuEntry[] = flattenFolderOptions(allFolders)
       .filter((fo) => fo.id !== f.folderId)
       .map((fo) => ({
         icon: "folder" as const,
-        label: t("sidebar.moveToFolder", { folder: fo.name }),
+        label: t("sidebar.moveToFolder", { folder: fo.path }),
         onClick: () =>
           guard(
             api.moveFeed(f.id, fo.id),
-            t("sidebar.toastMovedTo", { folder: fo.name }),
+            t("sidebar.toastMovedTo", { folder: fo.path }),
           ),
       }));
     if (f.folderId != null)
@@ -373,48 +457,85 @@ export default function Sidebar({
     ];
   };
 
-  const folderMenu = (folder: Folder): MenuEntry[] => [
-    {
-      icon: "check-all",
-      label: t("sidebar.markAllRead"),
-      onClick: () =>
-        guard(
-          api.markAllRead({ kind: "folder", value: folder.id }),
-          t("sidebar.toastMarkedAllRead"),
-        ),
-    },
-    {
-      icon: "refresh",
-      label: t("sidebar.refreshFolder"),
-      onClick: () => onRefresh({ folderId: folder.id }),
-    },
-    { separator: true },
-    {
-      icon: "settings",
-      label: t("sidebar.renameMenu"),
-      onClick: () =>
-        setPrompt({
-          title: t("sidebar.renameFolderTitle"),
-          initial: folder.name,
-          placeholder: t("sidebar.folderNamePlaceholder"),
-          onSubmit: (v) =>
-            guard(api.renameFolder(folder.id, v), t("sidebar.toastRenamed")),
-        }),
-    },
-    { separator: true },
-    {
-      icon: "trash",
-      label: t("sidebar.deleteFolder"),
-      danger: true,
-      onClick: () =>
-        guardDelete(
-          () => api.deleteFolder(folder.id),
-          t("sidebar.toastFolderDeleted"),
-          "folder",
-          folder.id,
-        ),
-    },
-  ];
+  const folderMenu = (current: Extract<Menu, { kind: "folder" }>): MenuEntry[] => {
+    const { folder } = current;
+    const targets = flattenFolderOptions(allFolders, folder.id)
+      .filter((f) => f.id !== folder.parentId);
+    if (current.moving) {
+      return [
+        {
+          icon: "arrow-left",
+          label: t("sidebar.backToFolderMenu"),
+          onClick: () => setMenu({ ...current, moving: false }),
+        },
+        { separator: true },
+        ...targets.map(({ id, path }) => ({
+          icon: "folder" as const,
+          label: path,
+          onClick: () => moveFolder(folder.id, id),
+        })),
+      ];
+    }
+    const moves: MenuEntry[] = [];
+    if (targets.length) moves.push({
+      icon: "folder",
+      label: t("sidebar.moveFolder"),
+      onClick: () => setMenu({ ...current, moving: true }),
+    });
+    if (folder.parentId != null) moves.push({
+      icon: "arrow-up",
+      label: t("sidebar.moveTopLevel"),
+      onClick: () => moveFolder(folder.id, null),
+    });
+    return [
+      {
+        icon: "check-all",
+        label: t("sidebar.markAllRead"),
+        onClick: () =>
+          guard(
+            api.markAllRead({ kind: "folder", value: folder.id }),
+            t("sidebar.toastMarkedAllRead"),
+          ),
+      },
+      {
+        icon: "refresh",
+        label: t("sidebar.refreshFolder"),
+        onClick: () => onRefresh({ folderId: folder.id }),
+      },
+      { separator: true },
+      {
+        icon: "settings",
+        label: t("sidebar.renameMenu"),
+        onClick: () =>
+          setPrompt({
+            title: t("sidebar.renameFolderTitle"),
+            initial: folder.name,
+            placeholder: t("sidebar.folderNamePlaceholder"),
+            onSubmit: (v) =>
+              guard(api.renameFolder(folder.id, v), t("sidebar.toastRenamed")),
+          }),
+      },
+      {
+        icon: "plus",
+        label: t("sidebar.newSubfolder"),
+        onClick: () => createFolder(folder.id),
+      },
+      ...moves,
+      { separator: true },
+      {
+        icon: "trash",
+        label: t("sidebar.deleteFolder"),
+        danger: true,
+        onClick: () =>
+          guardDelete(
+            () => api.deleteFolder(folder.id),
+            t("sidebar.toastFolderDeleted"),
+            "folder",
+            folder.id,
+          ),
+      },
+    ];
+  };
 
   const tagMenu = (tag: Tag): MenuEntry[] => {
     const idx = allTags.findIndex((tg) => tg.id === tag.id);
@@ -489,17 +610,18 @@ export default function Sidebar({
       onSubmit: (v) => guard(api.createTag(v), t("sidebar.toastTagCreated")),
     });
 
-  // Creating a folder only touches the folders list, which `refreshAfterBulk`
-  // (and thus `guard`) doesn't cover — invalidate it explicitly.
-  const createFolder = () =>
+  const createFolder = (parentId: number | null = null) =>
     setPrompt({
-      title: t("app.newFolderTitle"),
+      title: parentId == null ? t("app.newFolderTitle") : t("sidebar.newSubfolderTitle", {
+        folder: formatFolderPath(allFolders, parentId),
+      }),
       initial: "",
       placeholder: t("app.folderNamePlaceholder"),
       onSubmit: (v) =>
         api
-          .createFolder(v)
+          .createFolder(v, parentId)
           .then(() => {
+            if (parentId != null) setCollapsed((s) => ({ ...s, [parentId]: false }));
             qc.invalidateQueries({ queryKey: ["folders"] });
             onToast(t("app.folderCreated"));
           })
@@ -717,22 +839,20 @@ export default function Sidebar({
   );
 
   // ── feed row ──
-  const feedRow = (f: Feed) => (
+  const feedRow = (f: Feed, depth: number) => (
     <div
       key={f.id}
-      ref={isActive({ kind: "feed", value: f.id }) ? activeFeedRef : undefined}
+      ref={isActive({ kind: "feed", value: f.id }) ? activeRowRef : undefined}
+      style={{ "--depth": depth } as React.CSSProperties}
       className={`sb-item ${
         isActive({ kind: "feed", value: f.id }) ? "active" : ""
-      } ${dragId === f.id ? "dragging" : ""}`}
+      } ${drag?.kind === "feed" && drag.id === f.id ? "dragging" : ""}`}
       role="button"
       tabIndex={0}
       aria-current={isActive({ kind: "feed", value: f.id }) || undefined}
       draggable
-      onDragStart={() => setDragId(f.id)}
-      onDragEnd={() => {
-        setDragId(null);
-        setDropFolder(null);
-      }}
+      onDragStart={(e) => startDrag(e, { kind: "feed", id: f.id })}
+      onDragEnd={endDrag}
       onClick={() => select({ kind: "feed", value: f.id }, f.title)}
       onKeyDown={onActivate(() => select({ kind: "feed", value: f.id }, f.title))}
       onContextMenu={(e) => {
@@ -753,6 +873,70 @@ export default function Sidebar({
       )}
     </div>
   );
+
+  const folderRow = (folder: FolderNode, depth: number, prefix: string): React.ReactNode => {
+    const { id, children } = folder;
+    const direct = byFolder.get(id) ?? [];
+    const active = isActive({ kind: "folder", value: id });
+    // The backend total covers all descendants and hidden ai_dedup sources.
+    // Keep an expanded badge when merged articles have no visible feed badge.
+    const visibleUnread = direct.reduce((n, f) => n + f.unreadCount, 0)
+      + children.reduce((n, child) => n + (child.unreadCount ?? 0), 0);
+    const unread = folder.unreadCount ?? visibleUnread;
+    if (filterUnread && !unread && !active && !ancestors.includes(id)) return null;
+
+    const closed = collapsed[id];
+    const path = prefix + folder.name;
+    const open = () => select({ kind: "folder", value: id }, path);
+    return (
+      <div key={id}>
+        {/* Child folders are separate drop zones. An invalid drop on a child
+            must never bubble up to a valid ancestor. */}
+        <div {...dropZone(id)}>
+          <div
+            ref={active ? activeRowRef : undefined}
+            className={`sb-folder ${closed ? "collapsed" : ""} ${active ? "active" : ""} ${
+              drag?.kind === "folder" && drag.id === id ? "dragging" : ""
+            }`}
+            style={{ "--depth": depth } as React.CSSProperties}
+            title={path}
+            role="button"
+            tabIndex={0}
+            aria-current={active || undefined}
+            draggable
+            onDragStart={(e) => startDrag(e, { kind: "folder", id })}
+            onDragEnd={endDrag}
+            onClick={open}
+            onKeyDown={onActivate(open)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setMenu({ x: e.clientX, y: e.clientY, kind: "folder", folder });
+            }}
+          >
+            <button
+              type="button"
+              className="sb-folder-toggle"
+              aria-label={t(closed ? "sidebar.expandFolder" : "sidebar.collapseFolder")}
+              aria-expanded={!closed}
+              onKeyDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setCollapsed((s) => ({ ...s, [id]: !closed }));
+              }}
+            >
+              <Icon name="chevron-down" size={11} />
+            </button>
+            <span className="sb-folder-name">{folder.name}</span>
+            {showCounts && unread > 0 && (closed || active || unread > visibleUnread) && (
+              <span className="sb-count">{unread}</span>
+            )}
+          </div>
+          {!closed && direct.map((f) => feedRow(f, depth + 1))}
+        </div>
+        {!closed && children.map((child) => folderRow(child, depth + 1, path + " / "))}
+      </div>
+    );
+  };
 
   return (
     <div className="sidebar" role="navigation">
@@ -860,7 +1044,7 @@ export default function Sidebar({
               <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
             </button>
             <button
-              onClick={createFolder}
+              onClick={() => createFolder()}
               title={t("app.newFolderTitle")}
               aria-label={t("app.newFolderTitle")}
             >
@@ -894,8 +1078,8 @@ export default function Sidebar({
             visible below (its `unreadCount` sees the hidden ai_dedup sources)
             even when every visible feed is read. */}
         {allFeeds.length > 0 &&
-          unreadOnly &&
-          visibleFeeds.length === 0 &&
+          filterUnread &&
+          byFolder.size === 0 &&
           allFolders.every((f) => (f.unreadCount ?? 0) === 0) && (
             <div
               style={{
@@ -909,110 +1093,18 @@ export default function Sidebar({
             </div>
           )}
 
-        {/* Ungrouped feeds — also the drop zone for "move out of folder".
-            Rendered whenever there are ungrouped feeds, OR while a feed drag
-            is in progress: without the latter, a drag-to-ungroup would have
-            no target to land on once every feed lives inside a folder. */}
-        {(ungrouped.length > 0 ||
-          (dragId != null &&
-            allFeeds.find((f) => f.id === dragId)?.folderId != null)) && (
-          <div
-            onDragOver={(e) => {
-              if (dragId != null) {
-                e.preventDefault();
-                setDropFolder("none");
-              }
-            }}
-            onDrop={() => handleDrop(null)}
-            style={
-              dropFolder === "none"
-                ? { outline: "2px solid var(--accent)", borderRadius: 8 }
-                : undefined
-            }
-          >
-            {ungrouped.length > 0 ? (
-              ungrouped.map(feedRow)
-            ) : (
-              <div className="sb-drop-hint">{t("sidebar.dropUngroup")}</div>
+        {(ungrouped.length > 0 || canDrop(null)) && (
+          <div {...dropZone(null)}>
+            {canDrop(null) && (
+              <div className="sb-drop-hint">
+                {t(draggedFolder ? "sidebar.dropTopLevel" : "sidebar.dropUngroup")}
+              </div>
             )}
+            {ungrouped.map((f) => feedRow(f, 0))}
           </div>
         )}
 
-        {allFolders.map((folder) => {
-          const inFolder = visibleFeeds.filter((f) => f.folderId === folder.id);
-          // In "unread only" mode an empty folder is hidden — unless a drag is
-          // active, when it must stay as a drop target. `unreadCount` counts
-          // every feed in the folder *including* the hidden `ai_dedup` virtual
-          // sources, so a folder holding only unread merged articles survives.
-          if (unreadOnly && dragId == null && inFolder.length === 0 && (folder.unreadCount ?? 0) === 0)
-            return null;
-          const isCollapsed = collapsed[folder.id];
-          const folderActive = isActive({ kind: "folder", value: folder.id });
-          // Aggregate unread for the folder. Shown while collapsed or when the
-          // folder is the active view — expanded *and* not selected, the
-          // per-feed badges already carry the same signal and a header total
-          // would just duplicate them. The backend-computed total (which sees
-          // the hidden ai_dedup sources) wins; the feed-sum is the fallback
-          // for backends older than the field.
-          const folderUnread =
-            folder.unreadCount ?? inFolder.reduce((n, f) => n + f.unreadCount, 0);
-          return (
-            <div
-              key={folder.id}
-              onDragOver={(e) => {
-                if (dragId != null) {
-                  e.preventDefault();
-                  setDropFolder(folder.id);
-                }
-              }}
-              onDrop={() => handleDrop(folder.id)}
-              style={
-                dropFolder === folder.id
-                  ? { outline: "2px solid var(--accent)", borderRadius: 8 }
-                  : undefined
-              }
-            >
-              <div
-                className={`sb-folder ${isCollapsed ? "collapsed" : ""} ${
-                  folderActive ? "active" : ""
-                }`}
-                role="button"
-                tabIndex={0}
-                aria-current={folderActive || undefined}
-                onClick={() => select({ kind: "folder", value: folder.id }, folder.name)}
-                onKeyDown={onActivate(() =>
-                  select({ kind: "folder", value: folder.id }, folder.name),
-                )}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setMenu({ x: e.clientX, y: e.clientY, kind: "folder", folder });
-                }}
-              >
-                {/* The chevron is the expand/collapse affordance; clicking the
-                    folder name selects the folder's combined article view. */}
-                <button
-                  type="button"
-                  className="sb-folder-toggle"
-                  aria-label={t(
-                    isCollapsed ? "sidebar.expandFolder" : "sidebar.collapseFolder",
-                  )}
-                  aria-expanded={!isCollapsed}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCollapsed((s) => ({ ...s, [folder.id]: !isCollapsed }));
-                  }}
-                >
-                  <Icon name="chevron-down" size={11} />
-                </button>
-                <span className="sb-folder-name">{folder.name}</span>
-                {showCounts && (isCollapsed || folderActive) && folderUnread > 0 && (
-                  <span className="sb-count">{folderUnread}</span>
-                )}
-              </div>
-              {!isCollapsed && inFolder.map(feedRow)}
-            </div>
-          );
-        })}
+        {tree.map((folder) => folderRow(folder, 0, ""))}
 
         <div className="sb-section-title">
           <span>{t("sidebar.tags")}</span>
@@ -1137,18 +1229,20 @@ export default function Sidebar({
 
       {menu && (
         <ContextMenu
+          key={menu.kind === "folder" && menu.moving ? "destinations" : "actions"}
           x={menu.x}
           y={menu.y}
           items={
             menu.kind === "feed"
               ? feedMenu(menu.feed)
               : menu.kind === "folder"
-                ? folderMenu(menu.folder)
+                ? folderMenu(menu)
                 : menu.kind === "topic"
                   ? topicMenu(menu.topic)
                   : tagMenu(menu.tag)
           }
-          onClose={() => setMenu(null)}
+          // An action may have replaced this menu with the destination list.
+          onClose={() => setMenu((current) => current === menu ? null : current)}
         />
       )}
       {topicEditor && (

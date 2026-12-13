@@ -22,12 +22,11 @@
 //! rewritten to `https://x.com/<handle>` so the native X parser serves them
 //! instead of the (credential-hungry) RSSHub Twitter routes.
 
-use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::ingestion::fetch;
 use crate::ingestion::parsers::x;
-use crate::ingestion::parse;
 use crate::ingestion::rsshub;
+pub use crate::opml::import_feeds;
 use crate::opml::ImportedFeed;
 use reqwest::Client;
 use reqwest::header::ACCEPT;
@@ -354,59 +353,13 @@ pub fn to_imported(
                 imported.push(ImportedFeed {
                     feed_url: url,
                     title: display_title(feed).to_string(),
-                    folder: folder.clone(),
+                    folder_path: folder.iter().cloned().collect(),
                 });
             }
             FeedConversion::Unsupported => unsupported += 1,
         }
     }
     (imported, unsupported)
-}
-
-/// Bulk-insert import rows — the OPML import loop, shared by the desktop
-/// command and the CLI. One transaction for the whole import (a mid-list
-/// failure rolls back rather than leaving feeds and auto-created folders
-/// partly imported); already-subscribed URLs are skipped.
-///
-/// `folder_id` overrides every row's folder (the folder picker selects by
-/// id); when `None`, each row's folder *name* is resolved — creating it —
-/// or the row lands ungrouped.
-///
-/// Returns `(added, skipped)`.
-pub fn import_feeds(
-    conn: &rusqlite::Connection,
-    feeds: &[ImportedFeed],
-    folder_id: Option<i64>,
-) -> AppResult<(usize, usize)> {
-    let tx = conn.unchecked_transaction()?;
-    let mut added = 0;
-    let mut skipped = 0;
-    for feed in feeds {
-        if db::find_feed_by_url(&tx, &feed.feed_url)?.is_some() {
-            skipped += 1;
-            continue;
-        }
-        let folder_id = match folder_id {
-            Some(id) => Some(id),
-            None => match &feed.folder {
-                Some(name) => Some(db::folder_id_by_name(&tx, name)?),
-                None => None,
-            },
-        };
-        let source_type = parse::detect_source_type(&feed.feed_url);
-        db::insert_feed(
-            &tx,
-            &feed.feed_url,
-            None,
-            &feed.title,
-            None,
-            source_type,
-            folder_id,
-        )?;
-        added += 1;
-    }
-    tx.commit()?;
-    Ok((added, skipped))
 }
 
 #[cfg(test)]
@@ -568,7 +521,7 @@ mod tests {
         assert_eq!(imported.len(), 2);
         assert_eq!(imported[0].feed_url, "https://x.com/shao__meng");
         assert_eq!(imported[0].title, "Twitter @meng shao");
-        assert_eq!(imported[0].folder.as_deref(), Some("Folo"));
+        assert_eq!(imported[0].folder_path, ["Folo"]);
         assert_eq!(imported[1].feed_url, "https://example.com/feed.xml");
         assert_eq!(imported[1].title, "https://example.com/feed.xml");
     }

@@ -1,7 +1,9 @@
 //! OPML import/export — the portable subscription-list format every reader
 //! supports, so users can migrate in from (and out to) Reeder, Feedly, etc.
 
+use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::ingestion::parse::detect_source_type;
 use opml::{Head, Outline, OPML};
 use std::collections::BTreeMap;
 
@@ -9,10 +11,10 @@ use std::collections::BTreeMap;
 pub struct ImportedFeed {
     pub feed_url: String,
     pub title: String,
-    pub folder: Option<String>,
+    pub folder_path: Vec<String>,
 }
 
-/// Parse an OPML document into a flat list of feeds with their folder names.
+/// Parse an OPML document into a flat list of feeds with their folder paths.
 ///
 /// The document is run through [`tidy`] first: real-world OPML exports (Readwise
 /// Reader and many others) routinely emit bare `&` characters inside feed URLs
@@ -28,15 +30,11 @@ pub fn parse(content: &str) -> AppResult<Vec<ImportedFeed>> {
     // keep the first occurrence (preserves the user's original folder).
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut feeds = Vec::new();
-    let mut collect_into: Vec<ImportedFeed> = Vec::new();
+    let mut path = Vec::new();
     for outline in &doc.body.outlines {
-        collect(outline, None, &mut collect_into);
+        collect(outline, &mut path, &mut feeds);
     }
-    for feed in collect_into {
-        if seen.insert(feed.feed_url.clone()) {
-            feeds.push(feed);
-        }
-    }
+    feeds.retain(|feed| seen.insert(feed.feed_url.clone()));
     Ok(feeds)
 }
 
@@ -88,13 +86,7 @@ fn starts_valid_entity(rest: &str) -> bool {
 /// the `title` attribute. Many OPML exporters label folder/feed outlines with
 /// only `title` (which the spec permits), leaving `text` empty.
 ///
-/// A *whitespace-only* attribute counts as absent, not present: a folder
-/// outline labelled `text=" "` would otherwise pass its blank name down to
-/// `db::create_folder` (via `import_opml` → `folder_id_by_name`), which trims
-/// it to `""` — and `db::create_folder` now rejects an empty name, so the whole
-/// transactional import would abort on one stray outline. Treating a blank
-/// label as `None` here keeps such a feed importing as ungrouped (and a
-/// blank-labelled feed outline falling back to its URL for a title) instead.
+/// Blank outlines are transparent, preserving the path of any named ancestors.
 fn outline_label(outline: &Outline) -> Option<&str> {
     let label = if !outline.text.trim().is_empty() {
         Some(outline.text.as_str())
@@ -104,37 +96,87 @@ fn outline_label(outline: &Outline) -> Option<&str> {
     label.filter(|t| !t.trim().is_empty())
 }
 
-fn collect(outline: &Outline, folder: Option<&str>, out: &mut Vec<ImportedFeed>) {
+fn collect(outline: &Outline, path: &mut Vec<String>, out: &mut Vec<ImportedFeed>) {
+    let depth = path.len();
+    let label = outline_label(outline);
     if let Some(url) = &outline.xml_url {
-        let title = outline_label(outline).unwrap_or(url).to_string();
         out.push(ImportedFeed {
             feed_url: url.clone(),
-            title,
-            folder: folder.map(|s| s.to_string()),
+            title: label.unwrap_or(url).to_string(),
+            folder_path: path.clone(),
         });
+    } else if let Some(name) = label {
+        path.push(name.trim().to_owned());
     }
-    // A childless-of-feeds outline acts as a folder for its descendants. Use
-    // the same `text`-then-`title` label resolution feeds get — otherwise a
-    // folder outline labelled only with `title` would import its feeds into a
-    // folder with an empty name.
-    let child_folder = if outline.xml_url.is_none() && !outline.outlines.is_empty() {
-        outline_label(outline).or(folder)
-    } else {
-        folder
-    };
     for child in &outline.outlines {
-        collect(child, child_folder, out);
+        collect(child, path, out);
+    }
+    path.truncate(depth);
+}
+
+/// Bulk-insert import rows — the OPML import loop, shared by the desktop
+/// command and the CLI. One transaction for the whole import (a mid-list
+/// failure rolls back rather than leaving feeds and auto-created folders
+/// partly imported); already-subscribed URLs are skipped.
+///
+/// `folder_id` overrides every row's folder (the folder picker selects by
+/// id); when `None`, each row's folder path is resolved — creating it —
+/// or the row lands ungrouped.
+///
+/// Returns `(added, skipped)`.
+pub fn import_feeds(
+    conn: &rusqlite::Connection,
+    feeds: &[ImportedFeed],
+    folder_id: Option<i64>,
+) -> AppResult<(usize, usize)> {
+    let tx = conn.unchecked_transaction()?;
+    let mut added = 0;
+    let mut skipped = 0;
+    for feed in feeds {
+        if db::find_feed_by_url(&tx, &feed.feed_url)?.is_some() {
+            skipped += 1;
+            continue;
+        }
+        let folder_id = match folder_id {
+            Some(id) => Some(id),
+            None => db::ensure_folder_path(&tx, &feed.folder_path)?,
+        };
+        let source_type = detect_source_type(&feed.feed_url);
+        db::insert_feed(
+            &tx,
+            &feed.feed_url,
+            None,
+            &feed.title,
+            None,
+            source_type,
+            folder_id,
+        )?;
+        added += 1;
+    }
+    tx.commit()?;
+    Ok((added, skipped))
+}
+
+#[derive(Default)]
+struct Group {
+    feeds: Vec<Outline>,
+    children: BTreeMap<String, Group>,
+}
+
+impl Group {
+    fn into_outlines(mut self) -> Vec<Outline> {
+        self.feeds
+            .extend(self.children.into_iter().map(|(text, child)| Outline {
+                text,
+                outlines: child.into_outlines(),
+                ..Outline::default()
+            }));
+        self.feeds
     }
 }
 
-/// Build an OPML document from `(title, feed_url, folder)` tuples.
-///
-/// Empty `feed_url` entries are skipped (a feed with no URL has no meaning in
-/// OPML and would not round-trip through `parse`). `folder` is treated as
-/// ungrouped if it is `None`, the empty string, or whitespace-only — this
-/// matches the `parse` side, where blank folder outlines are mapped to
-/// ungrouped feeds.
-pub fn build(feeds: &[(String, String, Option<String>)]) -> AppResult<String> {
+/// Build one outline per shared path prefix, skipping empty URLs and blank labels.
+pub fn build(feeds: &[(String, String, Vec<String>)]) -> AppResult<String> {
     let mut doc = OPML {
         head: Some(Head {
             title: Some("Papr Subscriptions".to_string()),
@@ -143,44 +185,24 @@ pub fn build(feeds: &[(String, String, Option<String>)]) -> AppResult<String> {
         ..OPML::default()
     };
 
-    let mut by_folder: BTreeMap<Option<String>, Vec<Outline>> = BTreeMap::new();
-    for (title, url, folder) in feeds {
-        let trimmed_url = url.trim();
-        if trimmed_url.is_empty() {
-            // Skip entries with no feed URL: they would not round-trip through
-            // parse() anyway (xml_url is required for a feed outline).
+    let mut root = Group::default();
+    for (title, url, path) in feeds {
+        let url = url.trim();
+        if url.is_empty() {
             continue;
         }
-        // Normalise folder name so that empty/whitespace-only values land in
-        // the same ungrouped bucket as `None`. This keeps `build` symmetric
-        // with `parse`, where blank folder labels are mapped to ungrouped.
-        let normalised_folder = folder
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let outline = Outline {
+        let mut group = &mut root;
+        for name in path.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            group = group.children.entry(name.to_owned()).or_default();
+        }
+        group.feeds.push(Outline {
             text: title.clone(),
-            xml_url: Some(trimmed_url.to_string()),
+            xml_url: Some(url.to_owned()),
             r#type: Some("rss".to_string()),
             ..Outline::default()
-        };
-        by_folder
-            .entry(normalised_folder)
-            .or_default()
-            .push(outline);
+        });
     }
-
-    for (folder, outlines) in by_folder {
-        match folder {
-            Some(name) => doc.body.outlines.push(Outline {
-                text: name,
-                outlines,
-                ..Outline::default()
-            }),
-            None => doc.body.outlines.extend(outlines),
-        }
-    }
+    doc.body.outlines = root.into_outlines();
 
     doc.to_string().map_err(|e| AppError::Opml(e.to_string()))
 }
@@ -199,7 +221,7 @@ mod tests {
         assert_eq!(feeds.len(), 2);
         assert_eq!(feeds[0].title, "Blog A");
         assert_eq!(feeds[0].feed_url, "https://a.example/feed.xml");
-        assert!(feeds[0].folder.is_none());
+        assert!(feeds[0].folder_path.is_empty());
     }
 
     #[test]
@@ -212,7 +234,7 @@ mod tests {
         </body></opml>"#;
         let feeds = parse(xml).expect("parse");
         assert_eq!(feeds.len(), 2);
-        assert!(feeds.iter().all(|f| f.folder.as_deref() == Some("Tech")));
+        assert!(feeds.iter().all(|f| f.folder_path == ["Tech"]));
     }
 
     #[test]
@@ -227,7 +249,7 @@ mod tests {
         </body></opml>"#;
         let feeds = parse(xml).expect("parse");
         assert_eq!(feeds.len(), 1);
-        assert_eq!(feeds[0].folder.as_deref(), Some("News"));
+        assert_eq!(feeds[0].folder_path, ["News"]);
     }
 
     #[test]
@@ -243,17 +265,80 @@ mod tests {
     }
 
     #[test]
+    fn nested_folder_import_export_preserves_paths_and_merges_shared_outlines() {
+        let xml = r#"<opml version="2.0"><head/><body>
+            <outline text=" Tech ">
+                <outline text=" "><outline title="R&amp;D">
+                    <outline text="A/B">
+                        <outline text="One" xmlUrl="https://one.test/rss"/>
+                        <outline text="Two" xmlUrl="https://two.test/rss"/>
+                    </outline>
+                </outline></outline>
+                <outline text="Direct" xmlUrl="https://direct.test/rss"/>
+            </outline>
+            <outline text="Other"><outline text="A/B">
+                <outline text="Three" xmlUrl="https://three.test/rss"/>
+            </outline></outline>
+            <outline text="Loose" xmlUrl="https://loose.test/rss"/>
+        </body></opml>"#;
+        let conn = crate::db::test_conn();
+        let parsed = parse(xml).unwrap();
+        assert_eq!(parsed[0].folder_path, ["Tech", "R&D", "A/B"]);
+        assert_eq!(parsed[2].folder_path, ["Tech"]);
+        assert_eq!(parsed[3].folder_path, ["Other", "A/B"]);
+        assert!(parsed[4].folder_path.is_empty());
+        assert_eq!(super::import_feeds(&conn, &parsed, None).unwrap(), (5, 0));
+        assert_eq!(crate::db::list_folders(&conn).unwrap().len(), 5);
+        let exported = build(&crate::db::feeds_for_export(&conn).unwrap()).unwrap();
+        assert_eq!(exported.matches(r#"text="Tech""#).count(), 1);
+        assert_eq!(exported.matches(r#"text="A/B""#).count(), 2);
+        let round_trip = parse(&exported).unwrap();
+        assert_eq!(round_trip.len(), parsed.len());
+        for feed in parsed {
+            let found = round_trip
+                .iter()
+                .find(|f| f.feed_url == feed.feed_url)
+                .unwrap();
+            assert_eq!(found.title, feed.title);
+            assert_eq!(found.folder_path, feed.folder_path);
+        }
+    }
+
+    #[test]
+    fn too_deep_import_rolls_back_feeds_and_folders() {
+        let conn = crate::db::test_conn();
+        let mut feeds = parse(
+            r#"<opml version="2.0"><head/><body>
+            <outline text="Tech">
+                <outline text="One" xmlUrl="https://one.test/rss"/>
+                <outline text="Two" xmlUrl="https://two.test/rss"/>
+            </outline>
+        </body></opml>"#,
+        )
+        .unwrap();
+        feeds[1].folder_path = vec!["deep".to_owned(); crate::db::MAX_FOLDER_DEPTH + 1];
+        assert_eq!(
+            super::import_feeds(&conn, &feeds, None)
+                .unwrap_err()
+                .code_str(),
+            "folderMaxDepth"
+        );
+        assert!(crate::db::list_folders(&conn).unwrap().is_empty());
+        assert!(crate::db::list_feeds(&conn).unwrap().is_empty());
+    }
+
+    #[test]
     fn build_round_trips_through_parse() {
         let input = vec![
             (
                 "Folderless".to_string(),
                 "https://x.example/f".to_string(),
-                None,
+                vec![],
             ),
             (
                 "In Folder".to_string(),
                 "https://y.example/f".to_string(),
-                Some("Tech".to_string()),
+                vec!["Tech".to_string()],
             ),
         ];
         let xml = build(&input).expect("build");
@@ -263,13 +348,13 @@ mod tests {
             .iter()
             .find(|f| f.feed_url == "https://x.example/f")
             .expect("folderless feed");
-        assert!(folderless.folder.is_none());
+        assert!(folderless.folder_path.is_empty());
         let foldered = feeds
             .iter()
             .find(|f| f.feed_url == "https://y.example/f")
             .expect("foldered feed");
         assert_eq!(foldered.title, "In Folder");
-        assert_eq!(foldered.folder.as_deref(), Some("Tech"));
+        assert_eq!(foldered.folder_path, ["Tech"]);
     }
 
     #[test]
@@ -286,7 +371,7 @@ mod tests {
         let feeds = parse(xml).expect("parse");
         assert_eq!(feeds.len(), 1);
         assert!(
-            feeds[0].folder.is_none(),
+            feeds[0].folder_path.is_empty(),
             "a whitespace-only folder label must resolve to ungrouped"
         );
     }

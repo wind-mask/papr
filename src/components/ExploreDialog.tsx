@@ -2,6 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { flattenFolderOptions } from "../lib/folderTree";
 import { useArticleActions } from "../hooks/articleActions";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { reportError } from "../toast";
@@ -56,7 +57,11 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
     // it never goes stale within a session.
     staleTime: Infinity,
   });
-  const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
+  const folders = useQuery({
+    queryKey: ["folders"],
+    queryFn: api.listFolders,
+    select: flattenFolderOptions,
+  });
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
 
   // Already-subscribed feed URLs — entries the user has added flip to a
@@ -259,7 +264,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
               <option value="">{t("explore.noFolder")}</option>
               {folders.data!.map((f) => (
                 <option key={f.id} value={f.id}>
-                  {f.name}
+                  {f.path}
                 </option>
               ))}
             </select>

@@ -64,8 +64,10 @@ import type {
 
 // ── folders ──
 export const listFolders = () => invoke<Folder[]>("list_folders");
-export const createFolder = (name: string) =>
-  invoke<number>("create_folder", { name });
+export const createFolder = (name: string, parentId: number | null = null) =>
+  invoke<number>("create_folder", { name, parentId });
+export const moveFolder = (id: number, parentId: number | null) =>
+  invoke<void>("move_folder", { id, parentId });
 export const renameFolder = (id: number, name: string) =>
   invoke<void>("rename_folder", { id, name });
 export const deleteFolder = (id: number) =>

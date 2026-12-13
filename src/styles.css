@@ -603,6 +603,11 @@ button { font-family: inherit; }
   cursor: pointer;
   white-space: nowrap;
 }
+/* Indent the leading edge only, keeping unread counts in one column. */
+.sb-folder,
+.sb-item {
+  padding-inline-start: calc(10px + var(--depth, 0) * min(16px, 6%));
+}
 .sb-folder { border-radius: 7px; transition: background .12s, color .12s; }
 .sb-folder:hover { background: var(--hover); }
 .sb-folder.active { background: var(--accent-soft); color: var(--accent-ink); }
@@ -751,9 +756,12 @@ button { font-family: inherit; }
 .sb-footer .spacer { flex: 1; }
 
 /* Drag-sort */
-.sb-item.dragging { opacity: 0.4; }
-/* Placeholder drop target shown during a feed drag when no ungrouped feed
-   exists — gives "drag out of folder" somewhere to land. */
+.sb-item.dragging,
+.sb-folder.dragging { opacity: 0.4; }
+.sb-drop-active {
+  outline: 2px solid var(--accent);
+  border-radius: 8px;
+}
 .sb-drop-hint {
   margin: 2px 8px;
   padding: 10px 12px;

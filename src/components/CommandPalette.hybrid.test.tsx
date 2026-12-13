@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CommandPalette from "./CommandPalette";
 import { useUi } from "../store";
-import type { ArticleSummary, HybridSearchHit } from "../types";
+import type { ArticleSummary, Folder, HybridSearchHit } from "../types";
 
 const hit = (overrides: Partial<HybridSearchHit> = {}): HybridSearchHit => ({
   article: {
@@ -53,6 +53,7 @@ const h = vi.hoisted(() => {
   return {
     searchArticlesHybrid: vi.fn(async () => [] as HybridSearchHit[]),
     listFeeds: vi.fn(async () => []),
+    listFolders: vi.fn(async () => [] as Folder[]),
     setSetting: vi.fn(async () => {}),
     getSetting: vi.fn(async () => null),
     refreshTray: vi.fn(async () => {}),
@@ -109,6 +110,19 @@ describe("CommandPalette hybrid search", () => {
     );
     expect(await screen.findByText("端侧推理实战")).toBeTruthy();
     expect(screen.getByText("Both 84%")).toBeTruthy();
+  });
+
+  it("opens a nested folder by its full path", async () => {
+    h.listFolders.mockResolvedValueOnce([
+      { id: 1, name: "Tech", parentId: null, position: 0 },
+      { id: 2, name: "AI", parentId: 1, position: 0 },
+    ]);
+    renderPalette();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "tech / ai" } });
+    await waitFor(() => expect(h.searchArticlesHybrid).toHaveBeenCalled());
+    fireEvent.click(await screen.findByText("Tech / AI"));
+    expect(useUi.getState().query).toEqual({ kind: "folder", value: 2 });
+    expect(useUi.getState().queryLabel).toBe("Tech / AI");
   });
 
   it("switches mode from the tri-state pills", async () => {

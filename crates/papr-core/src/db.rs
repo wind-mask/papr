@@ -592,6 +592,11 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
         // `body_text`, so parser downgrade refreshes re-evaluate content-based rules
         // against the original source text instead of the already-rewritten body.
         M::up("ALTER TABLE articles ADD COLUMN raw_body_text TEXT;"),
+        // v32: existing folders remain at the root.
+        M::up(
+            "ALTER TABLE folders ADD COLUMN parent_id INTEGER REFERENCES folders(id) ON DELETE SET NULL;
+             CREATE INDEX idx_folders_parent ON folders(parent_id);",
+        ),
     ])
 });
 
@@ -683,6 +688,14 @@ pub fn open(path: &Path) -> AppResult<Connection> {
 pub fn open_reader(path: &Path) -> AppResult<Connection> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    // The CLI also opens older databases without migrating them. Present their
+    // flat folders as roots, without modifying the database on disk.
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version < 32 {
+        conn.execute_batch(
+            "CREATE TEMP VIEW folders AS SELECT id, name, position, NULL AS parent_id FROM main.folders",
+        )?;
+    }
     conn.pragma_update(None, "query_only", true)?;
     register_functions(&conn)?;
     Ok(conn)
@@ -690,19 +703,31 @@ pub fn open_reader(path: &Path) -> AppResult<Connection> {
 
 // ─────────────────────────── folders ───────────────────────────
 
+/// A top-level folder is at depth one.
+pub const MAX_FOLDER_DEPTH: usize = 8;
+
+/// SQL subquery shared with CLI counts. Bind the root id at the next positional
+/// parameter. Keep this uncorrelated so SQLite can build the set once.
+pub const FOLDER_SUBTREE_SQL: &str = "WITH RECURSIVE subtree(id) AS (
+    SELECT id FROM folders WHERE id = ?
+    UNION ALL
+    SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id
+) SELECT id FROM subtree";
+
 pub fn list_folders(conn: &Connection) -> AppResult<Vec<Folder>> {
-    // `unread_count` is computed here in SQL — over every feed in the folder,
-    // *including* the hidden `ai_dedup` virtual sources. The sidebar sums
-    // per-feed unread counts from `list_feeds`, which hides those sources, so
-    // without this aggregate an unread AI-merged digest would make a folder's
-    // badge wrong (or hide the folder entirely under "unread only").
+    // Aggregate once per direct folder (including hidden ai_dedup feeds),
+    // then propagate each count up to every ancestor.
     let mut stmt = conn.prepare(
-        "SELECT fl.id, fl.name, fl.position,
-                (SELECT COUNT(*) FROM articles a
-                 JOIN feeds f ON f.id = a.feed_id
-                 WHERE f.folder_id = fl.id AND a.is_read = 0) AS unread_count
-         FROM folders fl
-         ORDER BY fl.position, fl.name",
+        "WITH RECURSIVE unread(id, n) AS (
+             SELECT f.folder_id, COUNT(*) FROM feeds f JOIN articles a ON a.feed_id = f.id
+             WHERE a.is_read = 0 AND f.folder_id IS NOT NULL GROUP BY f.folder_id
+             UNION ALL
+             SELECT f.parent_id, u.n FROM unread u JOIN folders f ON f.id = u.id
+             WHERE f.parent_id IS NOT NULL
+         )
+         SELECT fl.id, fl.name, fl.position, fl.parent_id, COALESCE(SUM(u.n), 0)
+         FROM folders fl LEFT JOIN unread u ON u.id = fl.id
+         GROUP BY fl.id ORDER BY fl.position, fl.name",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -710,97 +735,209 @@ pub fn list_folders(conn: &Connection) -> AppResult<Vec<Folder>> {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 position: r.get(2)?,
-                unread_count: r.get(3)?,
+                parent_id: r.get(3)?,
+                unread_count: r.get(4)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-/// Create a folder, or return the existing one when a folder with the same
-/// name (case-insensitively) is already present.
-///
-/// `folders.name` carries no `UNIQUE` constraint, so without this guard two
-/// folders named "Tech" — or "Tech" and "tech" — could coexist, leaving the
-/// sidebar with confusing near-duplicates. Idempotent-on-name is also exactly
-/// what `folder_id_by_name` (and so OPML import) wants: a feed nested under a
-/// folder whose name already exists must land in *that* folder rather than a
-/// freshly created twin. This mirrors `create_tag`'s case-insensitive dedup.
-pub fn create_folder(conn: &Connection, name: &str) -> AppResult<i64> {
-    // Trim before the dedup lookup and the insert: a name carrying surrounding
-    // whitespace (a pasted OPML `<outline text=" Tech ">`, an accidental
-    // trailing space) is a different string from its trimmed twin, so the
-    // `COLLATE NOCASE` lookup below would miss the existing folder and spawn
-    // the near-duplicate the dedup exists to prevent. Normalising here — the
-    // one chokepoint every caller (UI prompt, OPML import) funnels through —
-    // keeps the invariant independent of any caller-side trimming.
+/// Folder metadata for CLI listings and export, without scanning articles.
+pub struct FolderPath {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub components: Vec<String>,
+}
+
+pub fn folder_paths(conn: &Connection) -> AppResult<Vec<FolderPath>> {
+    let mut stmt =
+        conn.prepare("SELECT id, name, parent_id FROM folders ORDER BY position, name")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let folders: HashMap<_, _> = rows
+        .iter()
+        .map(|(id, name, parent)| (*id, (name, *parent)))
+        .collect();
+    let mut paths = Vec::with_capacity(rows.len());
+    for &(id, _, parent_id) in &rows {
+        let mut components = Vec::new();
+        let mut current = Some(id);
+        while let Some(fid) = current {
+            if components.len() >= MAX_FOLDER_DEPTH {
+                return Err(AppError::code("folderMaxDepth"));
+            }
+            let &(name, parent) = folders.get(&fid).ok_or(AppError::code("folderNotFound"))?;
+            components.push(name.clone());
+            current = parent;
+        }
+        components.reverse();
+        paths.push(FolderPath {
+            id,
+            parent_id,
+            components,
+        });
+    }
+    Ok(paths)
+}
+
+fn folder_info(conn: &Connection, id: i64) -> AppResult<(String, Option<i64>)> {
+    conn.query_row(
+        "SELECT name, parent_id FROM folders WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?
+    .ok_or(AppError::code("folderNotFound"))
+}
+
+/// Walking the proposed parent's ancestors also catches moves into one's own subtree.
+fn parent_depth(
+    conn: &Connection,
+    mut parent: Option<i64>,
+    moving: Option<i64>,
+) -> AppResult<usize> {
+    let mut depth = 0;
+    while let Some(id) = parent {
+        if Some(id) == moving {
+            return Err(AppError::code("folderCycle"));
+        }
+        parent = folder_info(conn, id)?.1;
+        depth += 1;
+        if depth > MAX_FOLDER_DEPTH {
+            return Err(AppError::code("folderMaxDepth"));
+        }
+    }
+    Ok(depth)
+}
+
+fn sibling_named(
+    conn: &Connection,
+    name: &str,
+    parent: Option<i64>,
+    except: Option<i64>,
+) -> AppResult<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT id FROM folders WHERE name = ?1 COLLATE NOCASE AND parent_id IS ?2 AND id IS NOT ?3",
+        params![name, parent, except],
+        |r| r.get(0),
+    ).optional()?)
+}
+
+/// Idempotent within a single parent, including the root (NULL).
+pub fn create_folder(conn: &Connection, name: &str, parent_id: Option<i64>) -> AppResult<i64> {
     let name = name.trim();
-    // Reject an empty/whitespace-only name at the same chokepoint. The
-    // `PromptDialog` guards the interactive path, but `import_opml` reaches
-    // this through `folder_id_by_name` with no such guard: an OPML folder
-    // outline labelled with only whitespace (or an empty `text`/`title`
-    // attribute) would otherwise insert a blank-named folder into the sidebar,
-    // indistinguishable from a glitch and impossible to tell apart from any
-    // other blank folder. Mirrors the guard `rename_feed` already applies.
     if name.is_empty() {
         return Err(AppError::code("emptyFolderName"));
     }
-    if let Some(id) = conn
-        .query_row(
-            "SELECT id FROM folders WHERE name = ?1 COLLATE NOCASE",
-            params![name],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-    {
+    // OPML import and sync can already own the transaction.
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    if parent_depth(conn, parent_id, None)? >= MAX_FOLDER_DEPTH {
+        return Err(AppError::code("folderMaxDepth"));
+    }
+    if let Some(id) = sibling_named(conn, name, parent_id, None)? {
         return Ok(id);
     }
     conn.execute(
-        "INSERT INTO folders(name, position) VALUES (?1, (SELECT COALESCE(MAX(position),0)+1 FROM folders))",
-        params![name],
+        "INSERT INTO folders(name, parent_id, position)
+         SELECT ?1, ?2, COALESCE(MAX(position), 0) + 1 FROM folders WHERE parent_id IS ?2",
+        params![name, parent_id],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(id)
 }
 
-/// Rename a folder, rejecting a name that collides with a *different* folder.
-///
-/// `create_folder` collapses same-name folders, so a rename onto an existing
-/// folder's name (or a case variant of it) would otherwise recreate exactly
-/// the near-duplicate that dedup prevents — leaving the two functions
-/// inconsistent. Match case-insensitively and return the localisable
-/// `folderNameExists` code. Renaming a folder to its own name (or a case
-/// change of it) is allowed. Mirrors `rename_tag`.
 pub fn rename_folder(conn: &Connection, id: i64, name: &str) -> AppResult<()> {
-    // Trim so the collision check and the stored value match what `create_folder`
-    // would produce — otherwise a rename to `" Tech "` slips past the clash test
-    // against an existing `"Tech"` and recreates the near-duplicate.
     let name = name.trim();
-    // Reject an empty/whitespace-only name, the same guard `create_folder` and
-    // `rename_feed` apply: a rename to a blank string would leave the folder
-    // unlabelled in the sidebar with no recovery path short of renaming it
-    // again to something valid.
     if name.is_empty() {
         return Err(AppError::code("emptyFolderName"));
     }
-    let clash: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM folders WHERE name = ?1 COLLATE NOCASE AND id != ?2",
-            params![name, id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if clash.is_some() {
+    let tx = conn.unchecked_transaction()?;
+    let (_, parent) = folder_info(&tx, id)?;
+    if sibling_named(&tx, name, parent, Some(id))?.is_some() {
         return Err(AppError::code("folderNameExists"));
     }
-    conn.execute(
+    tx.execute(
         "UPDATE folders SET name = ?2 WHERE id = ?1",
         params![id, name],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn append_folder(conn: &Connection, id: i64, name: &str, parent: Option<i64>) -> AppResult<()> {
+    conn.execute(
+        "UPDATE folders SET name = ?2, parent_id = ?3,
+             position = (SELECT COALESCE(MAX(position), 0) + 1 FROM folders WHERE parent_id IS ?3)
+         WHERE id = ?1",
+        params![id, name, parent],
     )?;
     Ok(())
 }
 
+pub fn move_folder(conn: &Connection, id: i64, new_parent_id: Option<i64>) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    let (name, _) = folder_info(&tx, id)?;
+    let depth = parent_depth(&tx, new_parent_id, Some(id))?;
+    let height: usize = tx.query_row(
+        "WITH RECURSIVE subtree(id, height) AS (
+             SELECT ?1, 1
+             UNION ALL
+             SELECT f.id, s.height + 1 FROM folders f JOIN subtree s ON f.parent_id = s.id
+         ) SELECT MAX(height) FROM subtree",
+        [id],
+        |r| r.get(0),
+    )?;
+    if depth + height > MAX_FOLDER_DEPTH {
+        return Err(AppError::code("folderMaxDepth"));
+    }
+    if sibling_named(&tx, &name, new_parent_id, Some(id))?.is_some() {
+        return Err(AppError::code("folderNameExists"));
+    }
+    append_folder(&tx, id, &name, new_parent_id)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn delete_folder(conn: &Connection, id: i64) -> AppResult<()> {
-    conn.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
+    let tx = conn.unchecked_transaction()?;
+    let (_, parent) = folder_info(&tx, id)?;
+    let children = tx
+        .prepare("SELECT id, name FROM folders WHERE parent_id = ?1 ORDER BY position, id")?
+        .query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (child, name) in children {
+        // The deleted folder's own name is available to its children.
+        let mut candidate = name.clone();
+        let mut suffix = 2;
+        // Preserve pending siblings' literal names (e.g. an existing "News (2)").
+        while sibling_named(&tx, &candidate, parent, Some(id))?.is_some()
+            || sibling_named(&tx, &candidate, Some(id), Some(child))?.is_some()
+        {
+            candidate = format!("{name} ({suffix})");
+            suffix += 1;
+        }
+        append_folder(&tx, child, &candidate, parent)?;
+    }
+    tx.execute(
+        "UPDATE feeds SET folder_id = ?2 WHERE folder_id = ?1",
+        params![id, parent],
+    )?;
+    tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -1013,7 +1150,7 @@ pub fn feeds_to_refresh_in_folder(
 ) -> AppResult<Vec<FeedToRefresh>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES} AND folder_id = ?1"
+         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES} AND folder_id IN ({FOLDER_SUBTREE_SQL})"
     ))?;
     let rows = stmt
         .query_map(params![folder_id], |r| {
@@ -1141,7 +1278,7 @@ pub fn delete_feed(conn: &Connection, id: i64) -> AppResult<()> {
     Ok(())
 }
 
-/// Feeds for OPML export as `(title, feed_url, folder)` tuples. Newsletter,
+/// Feeds for OPML export as `(title, feed_url, folder_path)` tuples. Newsletter,
 /// parser and rsshub sources are excluded: OPML is an RSS-subscription
 /// interchange format. A newsletter's `feed_url` is a synthetic `imap://…`
 /// string, a parser feed's `x.com/<user>` URL is not a feed document, and an
@@ -1149,15 +1286,24 @@ pub fn delete_feed(conn: &Connection, id: i64) -> AppResult<()> {
 /// exporting any of the three would emit an `<outline>` any reader (Papr's
 /// own `import_opml` included) would treat as an RSS feed and then fail to
 /// HTTP-fetch forever, with the credentials not even carried.
-pub fn feeds_for_export(conn: &Connection) -> AppResult<Vec<(String, String, Option<String>)>> {
+pub fn feeds_for_export(conn: &Connection) -> AppResult<Vec<(String, String, Vec<String>)>> {
+    let paths: HashMap<_, _> = folder_paths(conn)?
+        .into_iter()
+        .map(|f| (f.id, f.components))
+        .collect();
     let mut stmt = conn.prepare(&format!(
-        "SELECT f.title, f.feed_url, fo.name
-         FROM feeds f LEFT JOIN folders fo ON fo.id = f.folder_id
-         WHERE f.source_type NOT IN {NON_HTTP_SOURCE_TYPES}
-         ORDER BY fo.name, f.title"
+        "SELECT title, feed_url, folder_id FROM feeds
+         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES} ORDER BY title"
     ))?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| {
+            let path = r
+                .get::<_, Option<i64>>(2)?
+                .and_then(|id| paths.get(&id))
+                .cloned()
+                .unwrap_or_default();
+            Ok((r.get(0)?, r.get(1)?, path))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -1176,14 +1322,21 @@ pub fn feed_urls_for_sync(conn: &Connection) -> AppResult<Vec<String>> {
     Ok(rows)
 }
 
-/// Find a folder by name, creating it if absent. Used during OPML import.
-/// Resolve a folder name to its id, creating the folder when absent. Used by
-/// OPML import to attach imported feeds to their folders. `create_folder` is
-/// itself case-insensitively idempotent, so an OPML folder whose name matches
-/// an existing folder (in any case) reuses that folder instead of spawning a
-/// near-duplicate.
+/// Resolve a flat sync category as a top-level folder.
 pub fn folder_id_by_name(conn: &Connection, name: &str) -> AppResult<i64> {
-    create_folder(conn, name)
+    create_folder(conn, name, None)
+}
+
+/// Resolve an OPML path, reusing each existing prefix.
+pub fn ensure_folder_path(conn: &Connection, path: &[String]) -> AppResult<Option<i64>> {
+    if path.len() > MAX_FOLDER_DEPTH {
+        return Err(AppError::code("folderMaxDepth"));
+    }
+    let mut parent = None;
+    for name in path {
+        parent = Some(create_folder(conn, name, parent)?);
+    }
+    Ok(parent)
 }
 
 pub fn move_feed(conn: &Connection, id: i64, folder_id: Option<i64>) -> AppResult<()> {
@@ -1415,11 +1568,11 @@ pub fn newsletter_sources_in_folder(
     folder_id: i64,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
     use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT s.feed_id, s.host, s.port, s.username, s.password, s.folder
          FROM newsletter_sources s JOIN feeds f ON f.id = s.feed_id
-         WHERE f.folder_id = ?1",
-    )?;
+         WHERE f.folder_id IN ({FOLDER_SUBTREE_SQL})",
+    ))?;
     let rows = stmt
         .query_map(params![folder_id], |r| {
             Ok((
@@ -1823,7 +1976,7 @@ pub fn parser_feeds_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<P
 /// the per-folder manual refresh.
 pub fn parser_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Vec<ParserFeed>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN} AND folder_id = ?1"
+        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN} AND folder_id IN ({FOLDER_SUBTREE_SQL})"
     ))?;
     let rows = stmt
         .query_map(params![folder_id], |r| {
@@ -2043,10 +2196,10 @@ pub fn rsshub_feeds_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<F
 
 /// rsshub feeds in a folder — the per-folder manual refresh.
 pub fn rsshub_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type = 'rsshub' AND folder_id = ?1",
-    )?;
+         WHERE source_type = 'rsshub' AND folder_id IN ({FOLDER_SUBTREE_SQL})",
+    ))?;
     let rows = stmt
         .query_map(params![folder_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -2429,7 +2582,7 @@ fn article_filter(query: &ArticleQuery, unread_only: bool) -> (Vec<String>, Vec<
             binds.push(Value::Integer(*id));
         }
         ArticleQuery::Folder(id) => {
-            where_clauses.push("f.folder_id = ?".into());
+            where_clauses.push(format!("f.folder_id IN ({FOLDER_SUBTREE_SQL})"));
             binds.push(Value::Integer(*id));
         }
         ArticleQuery::Tag(id) => {
@@ -3425,16 +3578,19 @@ pub fn mark_all_read(
     enqueue_sync: bool,
 ) -> AppResult<usize> {
     // WHERE fragment selecting the articles in the current view, plus an
-    // optional bound id (feed / folder / tag). `pred` is a fixed literal.
+    // optional bound id (feed / folder / tag).
+    let folder_pred;
     let (pred, id): (&str, Option<i64>) = match query {
         ArticleQuery::All | ArticleQuery::Unread => ("1", None),
         ArticleQuery::Starred => ("is_starred = 1", None),
         ArticleQuery::ReadLater => ("read_later = 1", None),
         ArticleQuery::Feed(id) => ("feed_id = ?1", Some(*id)),
-        ArticleQuery::Folder(id) => (
-            "feed_id IN (SELECT id FROM feeds WHERE folder_id = ?1)",
-            Some(*id),
-        ),
+        ArticleQuery::Folder(id) => {
+            folder_pred = format!(
+                "feed_id IN (SELECT id FROM feeds WHERE folder_id IN ({FOLDER_SUBTREE_SQL}))"
+            );
+            (&folder_pred, Some(*id))
+        }
         ArticleQuery::Tag(id) => (
             "id IN (SELECT article_id FROM article_tags WHERE tag_id = ?1)",
             Some(*id),
@@ -5293,7 +5449,7 @@ pub fn tool_search_articles(
         vals.push(Value::Integer(fid));
     }
     if let Some(foid) = folder_id {
-        sql.push_str(" AND f.folder_id = ?");
+        sql.push_str(&format!(" AND f.folder_id IN ({FOLDER_SUBTREE_SQL})"));
         vals.push(Value::Integer(foid));
     }
     if let Some(tid) = tag_id {
@@ -5362,7 +5518,7 @@ pub fn tool_list_recent_articles(
         vals.push(Value::Integer(fid));
     }
     if let Some(foid) = folder_id {
-        sql.push_str(" AND f.folder_id = ?");
+        sql.push_str(&format!(" AND f.folder_id IN ({FOLDER_SUBTREE_SQL})"));
         vals.push(Value::Integer(foid));
     }
     if let Some(tid) = tag_id {
@@ -7624,9 +7780,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v31 (`raw_body_text`); v29's own tables are
-        // asserted below.
-        assert_eq!(version, 31);
+        assert_eq!(version, 32);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -7656,7 +7810,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 32);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -7746,7 +7900,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 32);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -8028,7 +8182,9 @@ mod tests {
 
     #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32] {
+        for version in [
+            0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+        ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -8039,7 +8195,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(31)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(32)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -8051,28 +8207,49 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 32 {
+            if version == 31 {
+                conn.execute_batch(
+                    "INSERT INTO folders(id,name) VALUES(1,'Legacy');
+                                    UPDATE feeds SET folder_id=1;",
+                )
+                .unwrap();
+                let reader = open_reader(&path).unwrap();
+                let folders = list_folders(&reader).unwrap();
+                assert_eq!((folders[0].parent_id, folders[0].unread_count), (None, 1));
+                assert_eq!(feeds_to_refresh_in_folder(&reader, 1).unwrap().len(), 1);
+                assert_eq!(
+                    reader
+                        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                        .unwrap(),
+                    31
+                );
+            }
+            if version == 33 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 32).unwrap();
+                conn.pragma_update(None, "user_version", 33).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 32 {
+            if version == 33 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    32
+                    33
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    31
+                    32
                 );
+                if version == 31 {
+                    assert_eq!(folder_info(&conn, 1).unwrap(), ("Legacy".into(), None));
+                    assert_eq!(feed_folder_id(&conn, 1).unwrap(), Some(1));
+                }
                 if version > 0 {
                     let values: (String, i64, i64) = conn
                         .query_row(
@@ -11382,7 +11559,7 @@ mod tests {
     #[test]
     fn dedup_commit_undo_and_retention_protection() {
         let conn = test_conn();
-        let folder = create_folder(&conn, "Tech").unwrap();
+        let folder = create_folder(&conn, "Tech", None).unwrap();
         let feed_id = insert_feed(
             &conn,
             "https://example.com/tech.xml",
@@ -11622,7 +11799,7 @@ mod tests {
         // built from, and a later rematch must not have to undo an inherited
         // row. Pin the documented rule from `commit_dedup_cluster` step 4.
         let conn = test_conn();
-        let folder = create_folder(&conn, "Tech").unwrap();
+        let folder = create_folder(&conn, "Tech", None).unwrap();
         let feed_id = insert_feed(
             &conn,
             "https://example.com/tech.xml",
@@ -12563,23 +12740,315 @@ mod tests {
     //     UNIQUE constraint, so create/rename must dedup in code. ---
 
     #[test]
+    fn legacy_folder_json_defaults_to_root() {
+        let folder: Folder =
+            serde_json::from_str(r#"{"id":5,"name":"Legacy","position":1}"#).unwrap();
+        assert_eq!(folder.parent_id, None);
+        assert_eq!(
+            serde_json::to_value(folder).unwrap()["parentId"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn nested_folder_names_and_positions_are_scoped_to_siblings() {
+        let conn = test_conn();
+        let a = create_folder(&conn, "A", None).unwrap();
+        let b = create_folder(&conn, "B", None).unwrap();
+        let first = create_folder(&conn, "News", Some(a)).unwrap();
+        assert_eq!(create_folder(&conn, " news ", Some(a)).unwrap(), first);
+        let second = create_folder(&conn, "news", Some(b)).unwrap();
+        assert_ne!(first, second);
+        let other = create_folder(&conn, "Other", Some(a)).unwrap();
+        assert_eq!(
+            rename_folder(&conn, other, "NEWS").unwrap_err().code_str(),
+            "folderNameExists"
+        );
+        rename_folder(&conn, other, "B").unwrap();
+        let rows = list_folders(&conn).unwrap();
+        let position = |id| rows.iter().find(|f| f.id == id).unwrap().position;
+        assert_eq!(
+            (position(first), position(second), position(other)),
+            (1, 1, 2)
+        );
+        assert_eq!(
+            move_folder(&conn, first, Some(b)).unwrap_err().code_str(),
+            "folderNameExists"
+        );
+        move_folder(&conn, other, Some(b)).unwrap();
+        assert_eq!(folder_info(&conn, other).unwrap().1, Some(b));
+        assert_eq!(
+            list_folders(&conn)
+                .unwrap()
+                .iter()
+                .find(|f| f.id == other)
+                .unwrap()
+                .position,
+            2
+        );
+        assert_eq!(
+            move_folder(&conn, other, None).unwrap_err().code_str(),
+            "folderNameExists"
+        );
+        move_folder(&conn, first, None).unwrap();
+        assert_eq!(folder_id_by_name(&conn, "News").unwrap(), first);
+    }
+
+    #[test]
+    fn nested_folder_cycles_missing_parents_and_subtree_depth() {
+        let conn = test_conn();
+        let mut chain = vec![];
+        for i in 1..=MAX_FOLDER_DEPTH {
+            chain.push(create_folder(&conn, &i.to_string(), chain.last().copied()).unwrap());
+        }
+        let root = chain[0];
+        let last = *chain.last().unwrap();
+        for target in [root, last] {
+            assert_eq!(
+                move_folder(&conn, root, Some(target))
+                    .unwrap_err()
+                    .code_str(),
+                "folderCycle"
+            );
+        }
+        assert_eq!(
+            create_folder(&conn, "too deep", Some(last))
+                .unwrap_err()
+                .code_str(),
+            "folderMaxDepth"
+        );
+        assert_eq!(
+            create_folder(&conn, "missing", Some(999))
+                .unwrap_err()
+                .code_str(),
+            "folderNotFound"
+        );
+        assert_eq!(
+            move_folder(&conn, 999, None).unwrap_err().code_str(),
+            "folderNotFound"
+        );
+        assert_eq!(
+            move_folder(&conn, root, Some(999)).unwrap_err().code_str(),
+            "folderNotFound"
+        );
+        let branch = create_folder(&conn, "branch", None).unwrap();
+        let leaf = create_folder(&conn, "leaf", Some(branch)).unwrap();
+        assert_eq!(
+            move_folder(&conn, branch, Some(chain[MAX_FOLDER_DEPTH - 2]))
+                .unwrap_err()
+                .code_str(),
+            "folderMaxDepth"
+        );
+        assert_eq!(folder_info(&conn, branch).unwrap().1, None);
+        move_folder(&conn, branch, Some(chain[MAX_FOLDER_DEPTH - 3])).unwrap();
+        assert_eq!(
+            folder_paths(&conn)
+                .unwrap()
+                .iter()
+                .find(|f| f.id == leaf)
+                .unwrap()
+                .components
+                .len(),
+            MAX_FOLDER_DEPTH
+        );
+    }
+
+    #[test]
+    fn delete_folder_promotes_direct_children_and_feeds_atomically() {
+        let conn = test_conn();
+        let parent = create_folder(&conn, "Parent", None).unwrap();
+        let doomed = create_folder(&conn, "Old", Some(parent)).unwrap();
+        create_folder(&conn, "NEWS", Some(parent)).unwrap();
+        create_folder(&conn, "News (2)", Some(parent)).unwrap();
+        let child = create_folder(&conn, "News", Some(doomed)).unwrap();
+        let same = create_folder(&conn, "Old", Some(doomed)).unwrap();
+        let leaf = create_folder(&conn, "Leaf", Some(child)).unwrap();
+        let direct = insert_feed(
+            &conn,
+            "https://a.test",
+            None,
+            "A",
+            None,
+            SourceType::Rss,
+            Some(doomed),
+        )
+        .unwrap();
+        let nested = insert_feed(
+            &conn,
+            "https://b.test",
+            None,
+            "B",
+            None,
+            SourceType::Rss,
+            Some(child),
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TRIGGER stop_delete BEFORE DELETE ON folders BEGIN SELECT RAISE(ABORT, 'stop'); END;").unwrap();
+        assert!(delete_folder(&conn, doomed).is_err());
+        assert_eq!(
+            folder_info(&conn, child).unwrap(),
+            ("News".into(), Some(doomed))
+        );
+        assert_eq!(feed_folder_id(&conn, direct).unwrap(), Some(doomed));
+        conn.execute_batch("DROP TRIGGER stop_delete").unwrap();
+
+        delete_folder(&conn, doomed).unwrap();
+        assert_eq!(
+            folder_info(&conn, child).unwrap(),
+            ("News (3)".into(), Some(parent))
+        );
+        assert_eq!(
+            folder_info(&conn, same).unwrap(),
+            ("Old".into(), Some(parent))
+        );
+        assert_eq!(folder_info(&conn, leaf).unwrap().1, Some(child));
+        assert_eq!(feed_folder_id(&conn, direct).unwrap(), Some(parent));
+        assert_eq!(feed_folder_id(&conn, nested).unwrap(), Some(child));
+        delete_folder(&conn, parent).unwrap();
+        assert_eq!(folder_info(&conn, child).unwrap().1, None);
+        assert_eq!(feed_folder_id(&conn, direct).unwrap(), None);
+    }
+
+    #[test]
+    fn folder_subtree_filters_articles_counts_and_bulk_read() {
+        let conn = test_conn();
+        let root = create_folder(&conn, "Root", None).unwrap();
+        let branch = create_folder(&conn, "Branch", Some(root)).unwrap();
+        let leaf = create_folder(&conn, "Leaf", Some(branch)).unwrap();
+        let outside = create_folder(&conn, "Other", None).unwrap();
+        for (folder, name) in [(root, "direct"), (leaf, "nested"), (outside, "outside")] {
+            let feed =
+                insert_feed(&conn, name, None, name, None, SourceType::Rss, Some(folder)).unwrap();
+            let id = seed_dedup_article(&conn, feed, name, "Story", "-1 hour", false);
+            sync_article_fts(&conn, id, "Story", "").unwrap();
+        }
+        let hidden = ensure_dedup_virtual_feed(&conn, Some(leaf), "Merged").unwrap();
+        let digest = seed_dedup_article(&conn, hidden, "merged", "Digest", "-1 hour", false);
+        conn.execute(
+            "UPDATE articles SET article_kind = 'ai_merged' WHERE id = ?1",
+            [digest],
+        )
+        .unwrap();
+        let unread = |id| {
+            list_folders(&conn)
+                .unwrap()
+                .into_iter()
+                .find(|f| f.id == id)
+                .unwrap()
+                .unread_count
+        };
+        assert_eq!(
+            (unread(root), unread(branch), unread(leaf), unread(outside)),
+            (3, 2, 2, 1)
+        );
+        let query = ArticleQuery::Folder(root);
+        let rows = list_articles(&conn, &query, true, None, false, 10, 0).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|r| r.id == digest));
+        assert_eq!(
+            count_articles_with_triage(&conn, &query, true, TriageFilter::All).unwrap(),
+            3
+        );
+        assert_eq!(
+            tool_search_articles(
+                &conn,
+                "Story",
+                None,
+                Some(root),
+                None,
+                true,
+                false,
+                false,
+                None,
+                10
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        assert_eq!(
+            tool_list_recent_articles(
+                &conn,
+                None,
+                Some(branch),
+                None,
+                true,
+                false,
+                false,
+                None,
+                10
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        assert_eq!(mark_all_read(&conn, &query, true).unwrap(), 3);
+        assert_eq!((unread(root), unread(leaf), unread(outside)), (0, 0, 1));
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM sync_queue", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn folder_subtree_refresh_includes_each_source_kind() {
+        use crate::ingestion::newsletter::NewsletterConfig;
+        let conn = test_conn();
+        let root = create_folder(&conn, "Root", None).unwrap();
+        let branch = create_folder(&conn, "Branch", Some(root)).unwrap();
+        let leaf = create_folder(&conn, "Leaf", Some(branch)).unwrap();
+        let add =
+            |url, kind, folder| insert_feed(&conn, url, None, url, None, kind, folder).unwrap();
+        let rss = add("https://rss.test", SourceType::Rss, Some(leaf));
+        add("https://outside.test", SourceType::Rss, None);
+        let parser = add("https://x.com/test", SourceType::X, Some(leaf));
+        let hub = add("rsshub://test", SourceType::Rsshub, Some(leaf));
+        ensure_dedup_virtual_feed(&conn, Some(leaf), "Merged").unwrap();
+        let mail = insert_newsletter_source(
+            &conn,
+            "imap://mail.test",
+            "Mail",
+            &NewsletterConfig {
+                host: "mail.test".into(),
+                port: 993,
+                username: "reader".into(),
+                password: String::new(),
+                folder: "INBOX".into(),
+            },
+        )
+        .unwrap();
+        move_feed(&conn, mail, Some(leaf)).unwrap();
+        let http = feeds_to_refresh_in_folder(&conn, root).unwrap();
+        assert_eq!(http.len(), 1);
+        assert_eq!(http[0].0, rss);
+        assert_eq!(parser_feeds_in_folder(&conn, root).unwrap()[0].0, parser);
+        assert_eq!(rsshub_feeds_in_folder(&conn, root).unwrap()[0].0, hub);
+        assert_eq!(
+            newsletter_sources_in_folder(&conn, root).unwrap()[0].0,
+            mail
+        );
+    }
+
+    #[test]
     fn create_folder_is_idempotent_on_name() {
         let (conn, _aid) = test_db();
-        let first = create_folder(&conn, "Tech").unwrap();
+        let first = create_folder(&conn, "Tech", None).unwrap();
         // Re-creating the same name returns the existing id, not a second row.
-        assert_eq!(create_folder(&conn, "Tech").unwrap(), first);
+        assert_eq!(create_folder(&conn, "Tech", None).unwrap(), first);
         // Case-insensitive: "tech" resolves to the same folder as "Tech".
-        assert_eq!(create_folder(&conn, "tech").unwrap(), first);
+        assert_eq!(create_folder(&conn, "tech", None).unwrap(), first);
         assert_eq!(list_folders(&conn).unwrap().len(), 1);
     }
 
     #[test]
     fn folder_id_by_name_reuses_existing_folder_case_insensitively() {
-        // OPML import attaches feeds via `folder_id_by_name`; an imported
+        // Sync attaches feeds via `folder_id_by_name`; an imported
         // folder whose name matches an existing one (in any case) must reuse
         // that folder rather than spawn a near-duplicate.
         let (conn, _aid) = test_db();
-        let existing = create_folder(&conn, "News").unwrap();
+        let existing = create_folder(&conn, "News", None).unwrap();
         assert_eq!(folder_id_by_name(&conn, "news").unwrap(), existing);
         assert_eq!(list_folders(&conn).unwrap().len(), 1);
         // A genuinely new name still creates a folder.
@@ -12591,8 +13060,8 @@ mod tests {
     #[test]
     fn rename_folder_rejects_collision_with_another_folder() {
         let (conn, _aid) = test_db();
-        let tech = create_folder(&conn, "Tech").unwrap();
-        let news = create_folder(&conn, "News").unwrap();
+        let tech = create_folder(&conn, "Tech", None).unwrap();
+        let news = create_folder(&conn, "News", None).unwrap();
 
         // Renaming "News" onto an exact match of "Tech" is rejected with the
         // localisable code.
@@ -12619,7 +13088,7 @@ mod tests {
     #[test]
     fn rename_folder_allows_genuine_rename_and_self_case_change() {
         let (conn, _aid) = test_db();
-        let id = create_folder(&conn, "Misc").unwrap();
+        let id = create_folder(&conn, "Misc", None).unwrap();
         // A free name is accepted.
         rename_folder(&conn, id, "Reading").unwrap();
         // Re-casing the folder's *own* name is allowed (no other folder clashes).
@@ -12637,11 +13106,11 @@ mod tests {
         // plain "Tech" — without the trim the `COLLATE NOCASE` lookup misses
         // it and a second, visually identical folder is spawned.
         let (conn, _aid) = test_db();
-        let tech = create_folder(&conn, "Tech").unwrap();
-        assert_eq!(create_folder(&conn, "  Tech  ").unwrap(), tech);
-        assert_eq!(create_folder(&conn, "\tTech\n").unwrap(), tech);
+        let tech = create_folder(&conn, "Tech", None).unwrap();
+        assert_eq!(create_folder(&conn, "  Tech  ", None).unwrap(), tech);
+        assert_eq!(create_folder(&conn, "\tTech\n", None).unwrap(), tech);
         // The first creation also stores the trimmed form, not the padded one.
-        let padded = create_folder(&conn, " News ").unwrap();
+        let padded = create_folder(&conn, " News ", None).unwrap();
         let name: String = conn
             .query_row("SELECT name FROM folders WHERE id = ?1", [padded], |r| {
                 r.get(0)
@@ -12657,8 +13126,8 @@ mod tests {
         // must still be rejected — the trim makes the clash check see through
         // the padding instead of letting the near-duplicate slip past.
         let (conn, _aid) = test_db();
-        let _tech = create_folder(&conn, "Tech").unwrap();
-        let news = create_folder(&conn, "News").unwrap();
+        let _tech = create_folder(&conn, "Tech", None).unwrap();
+        let news = create_folder(&conn, "News", None).unwrap();
         let err = rename_folder(&conn, news, "  Tech  ").unwrap_err();
         assert!(matches!(err, AppError::Coded("folderNameExists")));
     }
@@ -12666,12 +13135,12 @@ mod tests {
     #[test]
     fn create_folder_rejects_an_empty_or_blank_name() {
         // An empty / whitespace-only name must be refused at the DB chokepoint:
-        // `import_opml` reaches `create_folder` through `folder_id_by_name`
+        // `import_opml` reaches `create_folder` through `ensure_folder_path`
         // without the `PromptDialog` guard, so a blank label would otherwise
         // insert an unlabelled folder into the sidebar. No row may be created.
         let (conn, _aid) = test_db();
         for blank in ["", "   ", "\t\n"] {
-            let err = create_folder(&conn, blank).unwrap_err();
+            let err = create_folder(&conn, blank, None).unwrap_err();
             assert!(
                 matches!(err, AppError::Coded("emptyFolderName")),
                 "blank name {blank:?} must be rejected"
@@ -12685,7 +13154,7 @@ mod tests {
         // Renaming a folder to a blank string would leave it unlabelled with
         // no recovery path — rejected the same way `create_folder` is.
         let (conn, _aid) = test_db();
-        let tech = create_folder(&conn, "Tech").unwrap();
+        let tech = create_folder(&conn, "Tech", None).unwrap();
         for blank in ["", "   ", "\t\n"] {
             let err = rename_folder(&conn, tech, blank).unwrap_err();
             assert!(matches!(err, AppError::Coded("emptyFolderName")));

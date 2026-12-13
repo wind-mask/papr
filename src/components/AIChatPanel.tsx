@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
+import { flattenFolderOptions } from "../lib/folderTree";
 import type { ChatTurn } from "../api";
 import { PANEL_BOUNDS, timelineContextRef, useUi } from "../store";
 import { renderMarkdown } from "../lib/markdown";
@@ -125,6 +126,7 @@ export default function AIChatPanel({
   const folders = useQuery({
     queryKey: ["folders"],
     queryFn: api.listFolders,
+    select: flattenFolderOptions,
     enabled: open,
   });
   const tags = useQuery({
@@ -483,12 +485,12 @@ export default function AIChatPanel({
     const q = pickerFilter.trim().toLowerCase();
     const out: { key: string; icon: "folder" | "rss" | "tag"; label: string; ctx: AiContextRef }[] = [];
     for (const f of folders.data ?? []) {
-      if (!q || f.name.toLowerCase().includes(q)) {
+      if (!q || f.path.toLowerCase().includes(q)) {
         out.push({
           key: `folder-${f.id}`,
           icon: "folder",
-          label: f.name,
-          ctx: { kind: "folder", folderId: f.id, name: f.name },
+          label: f.path,
+          ctx: { kind: "folder", folderId: f.id, name: f.path },
         });
       }
     }
