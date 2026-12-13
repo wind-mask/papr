@@ -36,6 +36,7 @@ pub struct TriageQueue {
     ids: std::collections::VecDeque<i64>,
     size: usize,
     unread_only: bool,
+    force_id: Option<i64>,
     pub prompt: String,
 }
 
@@ -45,7 +46,16 @@ impl TriageQueue {
             ids: ids.into(),
             size: TRIAGE_BATCH_SIZE,
             unread_only,
+            force_id: None,
             prompt: String::new(),
+        }
+    }
+
+    /// Only a single, explicitly chosen article can bypass the score check.
+    pub fn force_one(id: i64) -> Self {
+        Self {
+            force_id: Some(id),
+            ..Self::new(vec![id], false)
         }
     }
 
@@ -59,7 +69,7 @@ impl TriageQueue {
     ) -> AppResult<Vec<TriageArticleInput>> {
         while !self.ids.is_empty() {
             let ids: Vec<_> = self.ids.drain(..self.size.min(self.ids.len())).collect();
-            let mut batch = db::triage_inputs(conn, &ids, self.unread_only)?;
+            let mut batch = db::triage_inputs(conn, &ids, self.unread_only, self.force_id)?;
             if let Some(first) = batch.first() {
                 let rules = PromptRules::load(conn)?;
                 self.prompt = rules.criteria(first.folder_id).to_owned();
@@ -902,6 +912,56 @@ mod tests {
             .len(),
             13
         );
+    }
+
+    #[test]
+    fn force_only_selected_read_article_keeps_previous_result_on_failure() {
+        let conn = test_conn();
+        let folder = db::create_folder(&conn, "Gallery", None).unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            Some(folder),
+        )
+        .unwrap();
+        let id = add_article(&conn, feed, "a", "A");
+        let other = add_article(&conn, feed, "b", "B");
+        let mut prefs = preferences::Preferences::default();
+        prefs.folder_prompts.insert(folder, "New criteria".into());
+        prefs.save(&conn).unwrap();
+        db::set_read(&conn, id, true).unwrap();
+        let scores = HashMap::from([(id, parsed(5., "old"))]);
+        apply_triage_results(&conn, &[input(id, "A")], &scores, "m", 7.5, 4.).unwrap();
+        assert!(TriageQueue::new(vec![id], false)
+            .next_batch(&conn)
+            .unwrap()
+            .is_empty());
+        let mut q = TriageQueue::force_one(id);
+        let batch = q.next_batch(&conn).unwrap();
+        assert_eq!(q.prompt, "New criteria");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, id);
+        assert_eq!(q.remaining(), 0);
+        let failed = apply_triage_results(&conn, &batch, &HashMap::new(), "m", 7.5, 4.).unwrap();
+        assert_eq!(failed.failed, 1);
+        assert_eq!(triage_meta(&conn, id).status, "normal");
+        assert_eq!(triage_meta(&conn, id).final_score, Some(5.));
+        assert_eq!(triage_meta(&conn, id).ai_tags, ["old"]);
+        q.requeue(&batch);
+        let retry = q.next_batch(&conn).unwrap();
+        let scores = HashMap::from([(id, parsed(9., "new"))]);
+        apply_triage_results(&conn, &retry, &scores, "m", 7.5, 4.).unwrap();
+        assert_eq!(triage_meta(&conn, id).status, "high");
+        assert_eq!(triage_meta(&conn, id).ai_tags, ["new"]);
+        let summaries = db::article_summaries_by_ids(&conn, &[id, other]).unwrap();
+        assert_eq!(summaries[0].triage.as_ref().unwrap().final_score, Some(9.));
+        assert!(summaries[1].triage.is_none());
+        assert!(db::article_triage_meta(&conn, other).unwrap().is_none());
+        assert_eq!(db::count_unread(&conn).unwrap(), 1);
     }
 
     #[test]

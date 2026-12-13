@@ -1,9 +1,3 @@
-// The single, quiet triage surface: a score badge with a hover bubble on list
-// rows, and the reader's low-score rescue banner / high-score meta chip.
-//
-// Editorial Quiet rules: only high or rescued rows get a badge; mid scores stay
-// visually silent. Nothing here writes state — `onRescue` is the only action.
-
 import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { clampToViewport } from "../lib/viewport";
@@ -27,7 +21,8 @@ export default function TriageBadge({ triage, variant, onRescue }: Props) {
   const timer = useRef<number | undefined>(undefined);
   const anchor = useRef<HTMLSpanElement | null>(null);
 
-  if (!triage) return null;
+  if (!triage || triage.status === "failed" || triage.finalScore == null) return null;
+  const star = triage.status === "high" || triage.status === "rescued" ? "✦ " : "";
 
   if (variant === "reader") {
     if (triage.status === "low") {
@@ -58,24 +53,16 @@ export default function TriageBadge({ triage, variant, onRescue }: Props) {
         </div>
       );
     }
-    if (triage.status === "high" || triage.status === "rescued") {
-      return (
-        <div className="triage-reader-chip">
-          <span className="triage-score">✦ {fmt(triage.finalScore)}</span>
-          {triage.reason && <span>{triage.reason}</span>}
-          {triage.aiTags.map((tag) => (
-            <span className="triage-tag" key={tag}>
-              #{tag}
-            </span>
-          ))}
-        </div>
-      );
-    }
-    return null;
+    return (
+      <div className={`triage-reader-chip ${triage.status}`}>
+        <span className="triage-score">{star}{fmt(triage.finalScore)}</span>
+        {triage.reason && <span>{triage.reason}</span>}
+        {triage.aiTags.map((tag) => (
+          <span className="triage-tag" key={tag}>#{tag}</span>
+        ))}
+      </div>
+    );
   }
-
-  // Row variant: quiet by design, only the pick-worthy rows surface a badge.
-  if (triage.status !== "high" && triage.status !== "rescued") return null;
 
   const show = () => {
     window.clearTimeout(timer.current);
@@ -102,7 +89,7 @@ export default function TriageBadge({ triage, variant, onRescue }: Props) {
     <>
       <span
         ref={anchor}
-        className={`triage-badge ${triage.status === "rescued" ? "rescued" : ""}`}
+        className={`triage-badge ${triage.status}`}
         data-no-hover-preview
         tabIndex={0}
         aria-describedby={open ? id : undefined}
@@ -111,7 +98,7 @@ export default function TriageBadge({ triage, variant, onRescue }: Props) {
         onFocus={show}
         onBlur={hide}
       >
-        ✦ {fmt(triage.finalScore)}
+        {star}{fmt(triage.finalScore)}
       </span>
       {open && pos && (
         <span

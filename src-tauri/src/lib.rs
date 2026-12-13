@@ -342,6 +342,7 @@ pub fn run() {
             commands::ai_digest,
             commands::ai_rate_articles,
             commands::triage_run_batch,
+            commands::triage_run_one,
             commands::triage_cancel_run,
             commands::triage_get_counts,
             commands::triage_list_low_review,

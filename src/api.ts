@@ -180,6 +180,9 @@ export function triageRunBatch(
 export const triageCancelRun = (runId: string) =>
   invoke<void>("triage_cancel_run", { runId });
 
+export const triageRunOne = (articleId: number) =>
+  invoke<TriageProgress>("triage_run_one", { articleId });
+
 export const triageGetCounts = (query: ArticleQuery, unreadOnly: boolean) =>
   invoke<TriageCounts>("triage_get_counts", { query, unreadOnly });
 

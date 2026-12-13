@@ -7,6 +7,7 @@ import { useUi } from "../store";
 import { reportError } from "../toast";
 import { useRevealSelected } from "../hooks/useRevealSelected";
 import Icon from "./Icon";
+import TriageBadge from "./TriageBadge";
 import type { TopicTimelineItem } from "../types";
 
 interface Props {
@@ -83,6 +84,7 @@ const TimelineRow = memo(function TimelineRow({
         <span className="topic-timeline-title">{article.title}</span>
         <span className="topic-timeline-meta">
           <span>{article.feedTitle}</span>
+          <TriageBadge triage={article.triage} variant="row" />
           <span className={`topic-match-source source-${item.matchSource}`}>
             {Math.round(item.matchScore * 100)}%
             {item.matchedTag ? ` · #${item.matchedTag}` : ""}

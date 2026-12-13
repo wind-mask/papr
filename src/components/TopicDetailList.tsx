@@ -7,6 +7,7 @@ import { relTime } from "../lib/feedMeta";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useRevealSelected } from "../hooks/useRevealSelected";
+import TriageBadge from "./TriageBadge";
 import { useUi } from "../store";
 import type {
   TopicArticleRow,
@@ -331,6 +332,7 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
                       <h3 className="art-title" title={rt.hasTranslation ? a.title : undefined}>
                         {rt.title}
                       </h3>
+                      <TriageBadge triage={a.triage} variant="row" />
                     </div>
                     <div className="topic-evidence-row">
                       {ev.slice(0, 3).map((tag) => (

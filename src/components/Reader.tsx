@@ -38,7 +38,7 @@ import { IntegrationIcon } from "./SettingsDialog";
 import TagPicker from "./TagPicker";
 import HighlightLayer from "./HighlightLayer";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
-import TriageBadge from "./TriageBadge";
+import ArticleTriage from "./ArticleTriage";
 import Lightbox from "./Lightbox";
 import RelatedArticles from "./RelatedArticles";
 
@@ -2144,7 +2144,7 @@ export default function Reader({ onToast }: Props) {
             </div>
           )}
 
-          <TriageBadge triage={a.triage} variant="reader" onRescue={rescueFromTriage} />
+          <ArticleTriage articleId={a.id} triage={a.triage} onRescue={rescueFromTriage} />
 
           {articleTopics.data && articleTopics.data.length > 0 && (
             <div className="article-topics">

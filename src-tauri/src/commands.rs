@@ -6518,6 +6518,8 @@ pub enum TriageMode {
     Retry,
     All,
     #[serde(skip)]
+    Force(i64),
+    #[serde(skip)]
     Refresh,
 }
 
@@ -6548,6 +6550,7 @@ pub(crate) async fn run_triage_batch_inner(
                 .map(|ids| triage::TriageQueue::new(ids, unread_only))
         };
         match mode {
+            TriageMode::Force(id) => triage::TriageQueue::force_one(id),
             TriageMode::All => select(db::TriageCandidates::Both, limit)?,
             TriageMode::Retry => select(db::TriageCandidates::Failed, Some(cap))?,
             TriageMode::Batch => select(db::TriageCandidates::Pending, Some(cap))?,
@@ -6694,6 +6697,18 @@ pub async fn triage_run_batch(
     ).await;
     state.finish_ai_run(&run_id, &cancel);
     result
+}
+
+#[tauri::command]
+pub async fn triage_run_one(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<TriageProgress> {
+    run_triage_batch_inner(
+        &app, state.inner(), ArticleQuery::All, false, TriageMode::Force(article_id),
+        None, None, None,
+    ).await
 }
 
 #[tauri::command]

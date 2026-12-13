@@ -3304,8 +3304,11 @@ pub fn article_summaries_by_ids(
                             a.article_kind,
                             (SELECT COUNT(*) FROM dedup_merges dm
                              JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
-                             WHERE dm.merged_article_id = a.id)
+                             WHERE dm.merged_article_id = a.id),
+                            t.status, t.base_score, t.interest_delta, t.final_score,
+                            t.ai_tags_json, t.reason, t.user_rescued
                      FROM articles a JOIN feeds f ON f.id = a.feed_id
+                     LEFT JOIN article_triage t ON t.article_id = a.id
                      WHERE a.id = ?1",
                     snippet_len = PREVIEW_SNIPPET_CHARS,
                 ),
@@ -3327,7 +3330,7 @@ pub fn article_summaries_by_ids(
                         read_later: r.get(12)?,
                         article_kind: r.get(13)?,
                         merged_source_count: r.get(14)?,
-                        triage: None,
+                        triage: triage_meta_from_row(r, 15)?,
                     })
                 },
             )
@@ -6209,9 +6212,7 @@ pub fn upsert_article_triage(
     Ok(())
 }
 
-/// Record a Fail-Open parse/model failure. The article stays fully visible in
-/// every list view (no triage row would be equivalent); a rescued row is never
-/// downgraded to failed.
+/// A failed attempt may update a previous failure, never a successful score.
 pub fn mark_article_triage_failed(
     conn: &Connection,
     article_id: i64,
@@ -6224,11 +6225,9 @@ pub fn mark_article_triage_failed(
          VALUES (?1, 'failed', 0.0, '[]', '', '', 0, ?2,
                  strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
          ON CONFLICT(article_id) DO UPDATE SET
-             status = CASE WHEN article_triage.user_rescued = 1
-                           THEN article_triage.status ELSE 'failed' END,
-             error_code = CASE WHEN article_triage.user_rescued = 1
-                               THEN article_triage.error_code ELSE excluded.error_code END,
-             updated_at = excluded.updated_at",
+             error_code = excluded.error_code,
+             updated_at = excluded.updated_at
+         WHERE article_triage.status = 'failed'",
         params![article_id, error_code],
     )?;
     Ok(())
@@ -6724,17 +6723,18 @@ pub(crate) fn triage_inputs(
     conn: &Connection,
     ids: &[i64],
     unread_only: bool,
+    force_id: Option<i64>,
 ) -> AppResult<Vec<TriageArticleInput>> {
     let mut stmt = conn.prepare_cached(
         "SELECT a.id, f.title, a.title, substr(a.body_text, 1, 240), f.folder_id
          FROM articles a JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
          WHERE a.id = ?1 AND (?2 = 0 OR a.is_read = 0)
-           AND (t.status IS NULL OR t.status = 'failed')",
+           AND (a.id = ?3 OR t.status IS NULL OR t.status = 'failed')",
     )?;
     let mut rows = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Some(row) = stmt.query_row(params![id, unread_only], |r| {
+        if let Some(row) = stmt.query_row(params![id, unread_only, force_id], |r| {
             Ok(TriageArticleInput {
                 folder_id: r.get(4)?,
                 id: r.get(0)?,
